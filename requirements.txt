@@ -1,0 +1,8 @@
+torch
+numpy
+matplotlib
+transformers>=4.53
+tokenizers
+pytest
+# só para o streaming do FineWeb2-HQ (build_tree.py, token_partition.py, treino)
+datasets

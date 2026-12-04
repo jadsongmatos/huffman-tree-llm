@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+train_smol_tree_full - treino completo (todos os pesos, sem LoRA) do SmolLM3 modificado.
+
+A ARVORE MANDA NO MODELO, nunca o contrario: o codigo de Huffman puro do vocabulario (so
+frequencias do dataset, sem suavizacao nem ajuste) define a profundidade D, e o modelo tem D
+camadas, a camada k+1 no nivel k da arvore, com a atencao cada vez mais seletiva (so le as
+chaves da subarvore do caminho ja decidido). O modelo e o SmolTreeFull: a arquitetura do
+SmolLM3 (GQA, NoPE, RoPE, SwiGLU) com dois modulos REAIS de pesos por camada (escolhidos por
+token pelo caminho), cabeca hierarquica sobre o vocabulario inteiro (sem LM head) e um bit
+emitido por camada. Inicializa copiando pesos pre-treinados (cada camada nova copia uma
+camada da base, por `layer_map`; os dois modulos comecam iguais) ou, com --from-scratch,
+do zero com a config da base redimensionada para D camadas.
+
+Fluxo: carrega a base, mede a perplexidade dela no conjunto de validacao, tokeniza o corpus
+(FineWeb2-HQ por streaming ou arquivo local), obtem a arvore (de --tree, gerada por
+build_tree.py, ou contando as frequencias do corpus de treino), deriva o modelo dela e
+treina todos os parametros. A comparacao que importa e `val_ppl` do modelo da arvore contra
+`baseline_ppl` da base: ambos sao o log-verossimilhanca exato do token.
+
+Uso:
+  train_smol_tree_full.py [-m MODELO] [-c CONFIG] [--text-file ARQ] [--tree ARVORE.json]
+                          [--out-dir DIR] [--steps N] [--batch N] [--accum N] [--seq-len N] [--lr X]
+                          [--from-scratch] [--no-restrict] [--emit even|end]
+                          [--grad-checkpoint] [--dtype fp32|bf16]
+
+Saida: uma linha JSON por registro em stdout (cabecalho, avaliacao inicial e uma por
+`--eval-every`); em --out-dir: model.pt (state_dict inteiro), tree.json e codes.json.
+
+Memoria (estimativa, SmolLM3-3B com 34 camadas duplicadas e cabeca de 128k vetores = ~6,0 B de
+parametros): AdamW em fp32 pede ~16 bytes/parametro (~96 GB); bf16 puro, ~8 bytes (~48 GB),
+mais ativacoes. Cabe numa
+GPU de 80 GB ou com sharding (FSDP/DeepSpeed, nao incluido). Para GPU menor, use uma base
+menor da mesma familia.
+"""
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+import build_tree
+import finetune_smol_tree as ft
+import smol_tree
+import tree_lm
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="train_smol_tree_full.py", description=__doc__.split("\n\n")[0])
+    parser.add_argument("-m", "--model", default=ft.DEFAULT_MODEL)
+    parser.add_argument("-c", "--config", default="por_Latn", help="config do FineWeb2-HQ")
+    parser.add_argument("--text-file", default=None, help="corpus local (documentos separados por linha em branco)")
+    parser.add_argument("--tree", default=None, help="arvore gerada por build_tree.py (padrao: conta as frequencias do corpus de treino)")
+    parser.add_argument("--out-dir", default="smol_tree_full_out")
+    parser.add_argument("--max-docs", type=int, default=5000)
+    parser.add_argument("--max-chars", type=int, default=4000)
+    parser.add_argument("--val-docs", type=int, default=100)
+    parser.add_argument("--seq-len", type=int, default=256)
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--accum", type=int, default=1, help="micro-lotes por passo do otimizador")
+    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--eval-every", type=int, default=100)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1)
+    parser.add_argument("--warmup", type=int, default=50)
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32", help="tipo dos parametros treinaveis")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--emit", choices=("even", "end"), default="even")
+    parser.add_argument("--no-restrict", action="store_true", help="ablacao: atencao sem restricao pelo caminho")
+    parser.add_argument("--from-scratch", action="store_true", help="pesos aleatorios (a base so fornece config, tokenizer e a referencia)")
+    parser.add_argument("--grad-checkpoint", action="store_true", help="recomputa as camadas no backward (menos memoria)")
+    parser.add_argument("--save-every", type=int, default=0, help="grava checkpoint.pt a cada N passos (0 = so ao final)")
+    parser.add_argument("--resume", action="store_true", help="retoma de --out-dir/checkpoint.pt (modelo, otimizador, dados)")
+    parser.add_argument("--stop-at", type=int, default=0, help="para (gravando o checkpoint) ao chegar a este passo; --steps continua a ser o total")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args(argv)
+
+    if args.steps < 0 or args.seq_len < 2 or args.batch < 1 or args.accum < 1 or args.val_docs < 1:
+        ft.die("--steps, --seq-len, --batch, --accum e --val-docs invalidos", 2)
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    device = "cuda" if args.device == "auto" and torch.cuda.is_available() else ("cpu" if args.device == "auto" else args.device)
+    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
+    torch.manual_seed(args.seed)
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    base = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device).eval()
+    vocab, n_layers = base.config.vocab_size, base.config.num_hidden_layers
+
+    texts = ft.load_texts(args)
+    if len(texts) <= args.val_docs:
+        ft.die(f"poucos documentos ({len(texts)}) para --val-docs {args.val_docs}", 1)
+    train = torch.tensor(ft.tokenize(tokenizer, texts[:-args.val_docs]), dtype=torch.long)
+    val = torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
+    if train.numel() <= args.seq_len + 1:
+        ft.die("o corpus de treino e menor que uma janela", 1)
+    windows = ft.eval_windows(val, args.seq_len, args.batch, device)
+    baseline = ft.evaluate(base, windows, flat=True)
+
+    # a arvore vem so das frequencias do dataset (Huffman puro) e decide as camadas do modelo
+    if args.tree:
+        tree = build_tree.load_tree(args.tree)
+        if tree["vocab"] != vocab:
+            ft.die(f"a arvore tem {tree['vocab']} IDs e o modelo tem {vocab}", 1)
+    else:
+        if int(train.max()) >= vocab:
+            ft.die(f"o tokenizer produziu IDs fora do vocabulario do modelo ({vocab})", 1)
+        tree = build_tree.build(torch.bincount(train, minlength=vocab).tolist())
+    codes, counts = tree["codes"], tree["counts"]
+    spec = tree_lm.TreeSpec(codes)
+    base = base.to("cpu")
+    if args.from_scratch:
+        model = smol_tree.SmolTreeFull(smol_tree.config_for_layers(base.config, spec.layers), spec,
+                                       restrict=not args.no_restrict, emit=args.emit, dtype=dtype)
+        model.init_prior(counts)
+    else:
+        model = smol_tree.SmolTreeFull.from_base(base, spec, restrict=not args.no_restrict, emit=args.emit,
+                                                 dtype=dtype, n_layers=spec.layers)
+        model.init_head(counts)
+    del base
+    model.grad_checkpoint = args.grad_checkpoint
+    model.to(device)
+
+    total = sum(counts)
+    mean_len = sum(c * len(code) for c, code in zip(counts, codes)) / total
+    params = sum(p.numel() for p in model.parameters())
+    print(json.dumps({"model": args.model, "from_scratch": args.from_scratch, "base_layers": n_layers, "layers": model.n_layers,
+                      "vocab": vocab, "tree_depth": spec.layers, "tree_source": "file" if args.tree else "corpus",
+                      "layer_map": None if args.from_scratch or model.layer_map == list(range(model.n_layers)) else model.layer_map,
+                      "mean_code_len_bits": round(mean_len, 3),
+                      "emit_layers": model.schedule.emit, "emit": args.emit, "restrict": not args.no_restrict,
+                      "params": params, "trainable_params": sum(p.numel() for p in model.trainable_parameters()),
+                      "dtype": args.dtype,
+                      "train_tokens": train.numel(), "val_tokens": val.numel(),
+                      "baseline_nll": round(baseline, 4), "baseline_ppl": round(math.exp(baseline), 3)}), flush=True)
+
+    start = time.time()
+
+    def report(step: int, loss=None):
+        nll = ft.evaluate(model, windows, flat=False)
+        record = {"step": step, "val_nll": round(nll, 4), "val_ppl": round(math.exp(min(nll, 50)), 3),
+                  "seconds": round(time.time() - start, 1)}
+        if loss is not None:
+            record["train_loss"] = round(loss, 4)
+        print(json.dumps(record), flush=True)
+
+    out_dir = Path(args.out_dir)
+    checkpoint_path = out_dir / "checkpoint.pt"
+    resuming = args.resume and checkpoint_path.exists()
+    if not resuming:
+        report(0)
+    decay = [p for p in model.parameters() if p.ndim >= 2]
+    no_decay = [p for p in model.parameters() if p.ndim < 2]
+    optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
+                                   {"params": no_decay, "weight_decay": 0.0}], lr=args.lr, betas=(0.9, 0.95))
+    generator = torch.Generator().manual_seed(args.seed)
+    first_step = 1
+    if resuming:
+        state = torch.load(checkpoint_path, map_location="cpu")
+        model.load_state_dict(state["model"], strict=False)       # strict=False: buffers nao persistentes ficam de fora
+        optimizer.load_state_dict(state["optimizer"])
+        generator.set_state(state["generator"])
+        first_step = state["step"] + 1
+        model.to(device)
+
+    def save_checkpoint(step: int) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        torch.save({"step": step, "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "optimizer": optimizer.state_dict(), "generator": generator.get_state()}, checkpoint_path)
+
+    loss_value = None
+    for step in range(first_step, args.steps + 1):
+        progress = step / max(args.steps, 1)
+        scale = min(1.0, step / max(args.warmup, 1)) * (args.min_lr_ratio + (1 - args.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
+        for group in optimizer.param_groups:
+            group["lr"] = args.lr * scale
+        optimizer.zero_grad()
+        loss_value = 0.0
+        for _ in range(args.accum):
+            tokens, targets = ft.sample_batch(train, args.batch, args.seq_len, generator, device)
+            loss = model.loss(tokens, targets) / args.accum
+            loss.backward()
+            loss_value += loss.item()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        if step % args.eval_every == 0 or step == args.steps:
+            report(step, loss_value)
+        if (args.save_every and step % args.save_every == 0) or step == args.stop_at:
+            save_checkpoint(step)
+        if step == args.stop_at:
+            return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({name: tensor.detach().cpu() for name, tensor in model.state_dict().items()}, out_dir / "model.pt")
+    (out_dir / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (out_dir / "codes.json").write_text(json.dumps({"model": args.model, "depth": spec.layers, "codes": codes}),
+                                        encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
