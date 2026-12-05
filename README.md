@@ -7,6 +7,10 @@ Protótipo de pesquisa. O vocabulário é uma árvore de Huffman construída **s
 - A atenção só lê as chaves da subárvore do caminho já decidido e fica mais seletiva a cada camada (a camada 1, na raiz, é densa).
 - Cada camada tem dois módulos de pesos; o caminho escolhe um deles por token.
 
+![Diagrama do modelo em árvore de Huffman sobre o SmolLM3](figuras/diagrama_smoltree.png)
+
+Diagrama do modelo (`smol_tree.py`): a pilha de camadas com os dois módulos e o roteador de um bit por camada, a máscara de atenção das camadas 2 a 4 no exemplo de Gênesis 1:1, a correspondência entre os níveis da árvore e as camadas, e a cabeça hierárquica com a perda.
+
 ![Matriz de atenção completa, todas as camadas somadas](figuras/matriz_atencao_completa.png)
 
 Figura gerada com `python attention_matrix.py -o figuras/matriz_atencao_completa.png`: o painel A é o exemplo Gênesis 1:1 (11 palavras, D = 4) e o painel B usa o manual embutido do Python como corpus de palavras. Ela **não** usa a árvore real do FineWeb2-HQ.
