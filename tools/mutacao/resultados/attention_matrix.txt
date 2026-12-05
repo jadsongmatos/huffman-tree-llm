@@ -1,0 +1,45 @@
+# python tools/mutacao/executar.py attention_matrix  (2026-12-05, Python 3.12.16, torch 2.15.0, numpy 2.5.5, pytest 9.2.0)
+
+morto      window: alvo final some (sem +1)
+morto      window: ignora --start
+morto      window: fora por um na fronteira
+morto      window: start negativo aceito
+morto      encode_text: tokens especiais ligados
+morto      tree_case: ID == V aceito
+morto      tree_case: ID negativo aceito
+morto      tree_case: entradas e alvos trocados
+morto      tree_case: unidade palavras
+morto      tree_case: ignora a variante
+morto      tree_case: corpus_tokens errado
+morto      read_ids: negativo aceito (JSON)
+morto      read_ids: bool aceito
+morto      read_ids: lista vazia aceita
+morto      read_ids: so espaco separa
+morto      check: --ids sem --tree
+morto      check: --start sem --tree
+morto      check: --tokenizer sem --tree
+morto      check: texto e ids juntos
+morto      check: nem texto nem ids
+morto      check: ids com --tokenizer
+morto      _start: negativo aceito
+morto      token_case: tokenizador da CLI ignorado
+morto      token_case: vocab igual rejeitado
+morto      token_case: sem checar vocab
+morto      token_case: --start ignorado
+morto      token_case: variante ignorada
+morto      token_case: origem da janela
+morto      load_tokenizer: sem dica de --ids
+morto      scale_lines: sem linha do tokenizador
+morto      shorten: sem encurtar
+morto      panel_b: titulo sem unidade
+morto      report: sem tokenizador/fonte
+morto      stats: porcentagem inteira de novo
+morto      percent: sempre inteiro
+morto      percent: sempre uma casa
+morto      percent: limiar no valor cru
+morto      fonte: sem filtro
+morto      fonte: sem reserva
+morto      fonte: FONT sem filtro
+morto      main: --tree ignorado
+
+41 mortos, 0 sobreviventes, 0 equivalentes, 0 invalidos de 41

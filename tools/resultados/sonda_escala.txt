@@ -1,0 +1,3 @@
+V=128256 D=21 huffman 0.3s
+  tree: masks (21, 64, 64) em 11.9s, pico RSS 467 MB, soma=4244
+  smol: masks (21, 64, 64) em 10.7s, pico RSS 474 MB, soma=5450

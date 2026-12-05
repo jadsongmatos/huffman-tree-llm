@@ -9,7 +9,7 @@ Protótipo de pesquisa. O vocabulário é uma árvore de Huffman construída **s
 
 ![Diagrama do modelo em árvore de Huffman sobre o SmolLM3](figuras/diagrama_smoltree.png)
 
-Diagrama do modelo (`smol_tree.py`): a pilha de camadas com os dois módulos e o roteador de um bit por camada, a máscara de atenção das camadas 2 a 4 no exemplo de Gênesis 1:1, a correspondência entre os níveis da árvore e as camadas, e a cabeça hierárquica com a perda.
+Diagrama do modelo (`smol_tree.py`): a pilha de camadas com os dois módulos e o roteador de um bit por camada, a máscara de atenção das camadas 2 a 4 no exemplo de Gênesis 1:1, a correspondência entre os níveis da árvore e as camadas, e a cabeça hierárquica com a perda. A fonte editável está em `figuras/diagrama_smoltree/` (`Main.dc.html` e `canvas.json`, do canvas de design do Claude, onde ela abre e é editada).
 
 ![Matriz de atenção completa, todas as camadas somadas](figuras/matriz_atencao_completa.png)
 
@@ -29,9 +29,10 @@ Figura gerada com `python attention_matrix.py -o figuras/matriz_atencao_completa
 | `attention_matrix.py` | Matriz de atenção completa (todas as camadas somadas), com a máscara real de cada camada. |
 | `copy_task.py` | Probe de cópia (indução): `TreeLM` contra um Transformer denso. |
 | `token_partition.py` | Contagem de frequência por ID, códigos de Huffman e partições balanceadas por massa. |
-| `adaptive_dataset.py` | Huffman adaptativo (FGK e Vitter) sobre o FineWeb2-HQ em nível de byte; `token_partition.py` importa dele. Suas funções de FGK/Vitter importam `adaptive_huffman`, que não está neste repositório. |
+| `adaptive_dataset.py` | Huffman adaptativo (FGK e Vitter) sobre o FineWeb2-HQ em nível de byte; `token_partition.py` importa dele. Vem do projeto `huffman-coding-website` (MIT). |
+| `adaptive_huffman.py` | Codecs de Huffman adaptativo, FGK e Vitter (algoritmo A), sobre bytes, que `adaptive_dataset.py` usa. Também do `huffman-coding-website` (MIT), extraído do digest em `referencias/`. |
 
-Cada módulo tem o seu `test_*.py`.
+Cada módulo tem o seu `test_*.py`. `tools/` guarda os scripts de verificação (teste de mutação, compilação do kernel e simulações), com os resultados, e `referencias/` o material de apoio; o README de cada pasta descreve o que há nela.
 
 ## Testes
 
@@ -40,7 +41,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-417 testes passam e 1 é pulado (o do `mask_mod` em CuTe, que precisa do `cutlass`), com Python 3.12.16, torch 2.15.0, numpy 2.5.5, matplotlib 3.11.2, transformers 5.26.0 e pytest 9.2.0, em 46 s em 2 núcleos de CPU. Sem `transformers`, alguns módulos de teste são pulados.
+445 testes passam e 1 é pulado (o do `mask_mod` em CuTe, que precisa do `cutlass`), com Python 3.12.16, torch 2.15.0, numpy 2.5.5, matplotlib 3.11.2, transformers 5.26.0 e pytest 9.2.0, em 78 s em 2 núcleos de CPU; 42 s são da simulação Zipf de `test_tools.py`, que confere os números citados abaixo. Sem `transformers`, alguns módulos de teste são pulados.
 
 ## Árvore e figura com dados reais
 
@@ -87,11 +88,11 @@ O que foi verificado aqui, sem GPU e sem acesso ao Hub:
 - a máscara do layout é idêntica à do `SmolTree` em todas as camadas, e os blocos são exatos;
 - a mesma conta feita só nos blocos listados (emulação em PyTorch) dá a mesma saída e os mesmos gradientes que a máscara densa, inclusive no `SmolTreeFull` inteiro; a FlexAttention na CPU dá a mesma saída (a CPU não tem backward nem pula blocos);
 - o backend `fa4` cumpre o contrato do `flash_attn_func` diante de um módulo substituto (formatos, int32, `aux_tensors`, blocos nos dois sentidos);
-- o código-fonte do flash-attn4 (repositório `huggingface/kernels-community`, commit `4003e9f`, de onde sai a versão 2 do Hub) compila com esse `mask_mod` e esses blocos, em `FakeTensorMode`: forward e backward para SM90, só o forward para SM80 (o backward do kernel não existe abaixo de SM90). Uma máscara quebrada de propósito falha na compilação, então o `mask_mod` entra mesmo no kernel. SM100 não pôde ser compilado aqui (precisa do driver da NVIDIA).
+- o código-fonte do flash-attn4 (repositório `huggingface/kernels-community`, commit `4003e9f`, de onde sai a versão 2 do Hub) compila com esse `mask_mod` e esses blocos, em `FakeTensorMode` (`tools/compilar_fa4.py`, saída em `tools/resultados/compilar_fa4.txt`): forward e backward para SM90, só o forward para SM80 (o backward do kernel não existe abaixo de SM90). Uma máscara quebrada de propósito falha na compilação, então o `mask_mod` entra mesmo no kernel. SM100 não pôde ser compilado aqui (precisa do driver da NVIDIA).
 
 Nada rodou numa GPU: o tempo real e a exatidão numérica do kernel ficam para o `--bench` e para os testes numa máquina com CUDA.
 
-Em simulação (contagens Zipf com V = 100.278, sequência de 4096 tokens sorteados i.i.d., blocos 128 × 128), as 20 camadas calculam em média 23,8% dos blocos de uma atenção causal densa: 100% na camada 1, 60% na 2 e entre 13% e 18% da sexta em diante (71 dos 528 blocos na última). Texto real repete tokens em rajadas, então esses números mudam com dados reais.
+Em simulação (`tools/simulacao_zipf.py`: contagens Zipf com V = 100.278, sequência de 4096 tokens sorteados i.i.d., blocos 128 × 128), as 20 camadas calculam em média 23,8% dos blocos de uma atenção causal densa: 100% na camada 1, 60% na 2 e entre 13% e 18% da sexta em diante (71 dos 528 blocos na última). Texto real repete tokens em rajadas, então esses números mudam com dados reais.
 
 ## Estado e limitações
 

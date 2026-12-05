@@ -1,0 +1,67 @@
+# python tools/mutacao/executar.py count_shards  (2026-12-05, Python 3.12.16, torch 2.15.0, numpy 2.5.5, pytest 9.2.0)
+
+morto      dtype: fronteira (<= vira <)
+morto      cabecalho: versao nao conferida
+morto      cabecalho: nunca detectado
+morto      fill: uma leitura so
+morto      bincount: maximo nao conferido
+morto      bincount: ID == V aceito
+morto      bincount: posicao relativa ao bloco
+morto      bincount: sem minlength
+equivalente bincount: uint64 sem cast: com numpy 2.5 o np.bincount ja aceita uint64; o cast para intp fica para numpy mais antigo, e a checagem de max() roda antes
+morto      stream: posicao nao avanca
+morto      stream: cabecalho nunca checado
+morto      stream: cabecalho em todo bloco
+morto      stream: Content-Length ignorado
+morto      stream: multiplo antes de incompleto
+morto      stream: resto de bytes ignorado
+morto      stream: divmod sem resto
+morto      stream: para depois do primeiro bloco
+morto      url: Content-Length nao lido
+morto      transitorio: tudo repete
+morto      transitorio: 5xx nao repete
+morto      transitorio: 429 nao repete
+morto      transitorio: 408 nao repete
+morto      transitorio: 425 nao repete
+morto      retry: uma tentativa a menos
+morto      retry: sem espera
+morto      retry: espera linear
+morto      retry: espera depois da ultima
+morto      esquema: qualquer um aceito
+morto      esquema: URL lida como arquivo
+morto      paralelo: sempre serial
+morto      paralelo: pool de um
+morto      dedupe: repetidos contam
+morto      estado: retomada ignorada
+morto      estado: pendentes = todos
+morto      estado: sem gravacao final
+morto      estado: sem gravacao no intervalo
+morto      estado: intervalo invertido
+morto      estado: vocab nao conferido
+morto      estado: dtype nao conferido
+morto      estado: forma nao conferida
+morto      estado: shards fora da lista
+morto      lista: placeholder nao trocado
+morto      lista: base sem barra
+morto      lista: rotulo em vez do caminho
+morto      lista: virgulas demais aceitas
+morto      lista: comentario lido
+morto      lista: linhas contadas de 0
+morto      registro: profundidade com todos
+morto      registro: tokenizer sempre
+morto      registro: ints do numpy
+morto      cli: dtype padrao fixo
+morto      cli: dtype pequeno aceito
+morto      cli: origem padrao
+morto      cli: zero tokens aceito
+morto      cli: OSError vira traceback
+morto      cli: lista com OSError vira traceback
+morto      cli: estado nao repassado
+morto      cli: retries nao repassado
+morto      cli: tokenizer nao gravado
+morto      cli: repetidos contados no total
+morto      cli: base-dir nao repassado
+morto      cli: tokenizer-id nao repassado
+morto      import: torch no topo
+
+62 mortos, 0 sobreviventes, 1 equivalentes, 0 invalidos de 63

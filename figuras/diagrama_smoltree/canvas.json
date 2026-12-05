@@ -1,0 +1,26 @@
+{
+ "v": 3,
+ "createdOnFiles": {
+  "v": 1,
+  "at": "2026-12-04T21:37:16Z"
+ },
+ "title": "Diagrama do modelo em árvore de Huffman (SmolTree)",
+ "launch": {
+  "view": "canvas"
+ },
+ "pages": [],
+ "boards": {
+  "Main.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1960,
+   "title": "Tree-LM · SmolLM3 + Huffman"
+  }
+ },
+ "order": [
+  "Main.dc.html"
+ ],
+ "notes": {},
+ "designSystems": []
+}

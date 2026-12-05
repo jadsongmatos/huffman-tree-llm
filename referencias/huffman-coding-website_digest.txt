@@ -1,0 +1,2371 @@
+Directory structure:
+└── huffman-coding-website/
+    ├── README.md
+    ├── adaptive_animation.py
+    ├── adaptive_dataset.py
+    ├── adaptive_huffman.py
+    ├── AGENTS.md
+    ├── huffman_hf_tokenizer.py
+    ├── LICENSE
+    ├── test_adaptive_dataset.py
+    └── test_adaptive_huffman.py
+
+================================================
+FILE: README.md
+================================================
+# huffman-coding-website
+
+Duas ferramentas de Huffman sobre o mesmo repositório:
+
+- **Huffman estático sobre tokens** — `huffman_hf_tokenizer.py` monta a árvore
+  de uma frase a partir dos tokens de um tokenizer do Hugging Face e grava um PNG.
+- **Huffman adaptativo sobre o FineWeb2-HQ** — `adaptive_dataset.py` implementa
+  os algoritmos **FGK** e **Vitter** e aplica os dois ao dataset
+  `epfml/FineWeb2-HQ`, consumido por streaming.
+
+## Parte 1 — Huffman estático sobre tokens
+
+A hierarquia é centrada em **tokens**, não em bits:
+
+- **Raiz** — a frase completa.
+- **Nós internos** — combinações legíveis dos tokens descendentes.
+- **Folhas** — tokens individuais do tokenizer, com frequência e código binário.
+- **Arestas** — sem rótulos `0`/`1`.
+
+### Requisitos
+
+```bash
+pip install graphviz transformers
+sudo apt install graphviz   # binário `dot` do sistema
+```
+
+### Uso
+
+```bash
+# Texto como argumento
+huffman_hf_tokenizer.py "No princípio Deus criou os céus e a terra"
+
+# Texto via stdin
+printf 'seu texto' | huffman_hf_tokenizer.py -o saida.png
+
+# Escolher o tokenizer
+huffman_hf_tokenizer.py -m Qwen/Qwen2.5-0.5B "seu texto"
+
+# Abrir o PNG ao final
+huffman_hf_tokenizer.py -v "seu texto"
+```
+
+### Opções
+
+| Opção | Descrição |
+|---|---|
+| `-m`, `--model` | Tokenizer no Hugging Face. Padrão: `Qwen/Qwen2.5-7B`. |
+| `-o`, `--output` | Arquivo PNG de saída. Padrão: nome derivado do texto. |
+| `-v`, `--view` | Abre o PNG ao final. |
+| `--no-codes` | Oculta o código binário nas folhas. |
+| `-h`, `--help` | Mostra a ajuda. |
+
+### Convenções de linha de comando
+
+- **stdout** recebe apenas o caminho absoluto do PNG gerado — o dado é o
+  caminho, o relatório vai para stderr.
+- **stderr** recebe tokens, frequências, códigos e métricas de compressão.
+- **stdin** é lido quando o texto é omitido ou quando se usa `-`.
+- O PNG é gravado no diretório de trabalho atual.
+- Código de saída: `0` sucesso, `1` erro de execução, `2` uso inválido.
+
+```bash
+# Uso em pipeline
+PNG=$(huffman_hf_tokenizer.py "seu texto" 2>/dev/null)
+```
+
+### Exemplo de saída
+
+```text
+texto: No princípio Deus criou os céus e a terra. (repetido 3x)
+tokens (36): ['No', ' princípio', ' Deus', ' cri', 'ou', ' os', ' cé', 'us', ...]
+
+frequencias dos tokens:
+  ' princípio'   -> 3
+  ' Deus'        -> 3
+  ...
+
+codigos Huffman por token:
+  ' princípio'   -> 1000
+  'No'           -> 0110
+  ...
+
+compressao:
+  tokens distintos:           13
+  total de tokens:            36
+  comprimento do texto:       128 caracteres
+  huffman:                    135 bits (16.88 bytes)
+  fixo (8 bits/char):         1024 bits (128.00 bytes)
+  economia:                   889 bits (86.8%)
+  bits medios por token:      3.75
+  comprimento medio do codigo: 3.77 bits
+```
+
+### Detalhes de implementação
+
+- **Tokenização**: usa `tokenizer.encode(...)` seguido de
+  `tokenizer.decode([id])` para cada token. `convert_ids_to_tokens()` devolve
+  bytes corrompidos em tokenizers SentencePiece (ex.: `ĠprincÃŃpio` em vez de
+  ` princípio`), por isso não é usado.
+- **Desempate**: a heap usa frequência como chave primária e ordem de inserção
+  como secundária, tornando a árvore determinística.
+- **Exibição**: espaços viram `·` para ficarem visíveis; HTML é escapado;
+  textos longos são truncados em 40 caracteres.
+
+## Parte 2 — Huffman adaptativo (FGK e Vitter) sobre o FineWeb2-HQ
+
+### O que é
+
+Huffman **adaptativo** reconstrói a árvore durante a codificação: cada
+símbolo é codificado com a árvore que jáincorporou todos os símbolos
+anteriores. O resultado é uma codificação em **uma única passagem**, sem
+transmissão da árvore.
+
+Dois algoritmos estão implementados:
+
+| Algoritmo | Origem | Ideia |
+|---|---|---|
+| **FGK** | Faller, Gallager e Knuth (1985), via Vitter, JACM 34(4), §2 | Mantém a *propriedade de irmãos*: os nós são listados por peso não decrescente e cada par consecutivo da lista são irmãos. Ao incrementar um peso, o nó troca de lugar com o nó de maior número da mesma classe de peso. |
+| **Vitter** | Vitter, *Algorithm 673: Dynamic Huffman Coding*, ACM TOMS 15(2), 1989 | Mantém a invariante (*): para todo peso, as folhas vêm antes dos nós internos. A árvore é uma *floating tree* com numeração explícita e blocos; um nó desliza sobre um bloco inteiro em tempo constante. |
+
+O Vitter é superior ao FGK: minimiza **simultaneamente** o comprimento
+externo $\sum_i l(i)$ e a altura $\max_i h(i)$, o que o FGK não garante.
+
+### Nível de byte e escape do O-node
+
+Os textos são convertidos para **bytes UTF-8**, e não para caracteres: assim o
+alfabeto tem no máximo 256 símbolos e cabe no O-node de 8 bits.
+
+Huffman **adaptativo** reconstrói a árvore durante a codificação: cada
+símbolo é codificado com a árvore que já incorporou todos os símbolos
+anteriores. O resultado é uma codificação em **uma única passagem**, sem
+transmissão da árvore.
+
+Quando um símbolo ainda não apareceu, o encoder transmite o código do
+**O-node** (o nó externo que representa todos os símbolos ainda não vistos)
+seguido do símbolo propriamente dito:
+
+- **FGK**: 8 bits fixos para o byte.
+- **Vitter**: o índice do símbolo entre os ainda não vistos, codificado com o
+  código mínimo prefixal do Algorithm 673 (`E` ou `E+1` bits).
+
+O O-node é então dividido: um filho continua sendo O-node e o outro passa a
+representar o símbolo novo.
+
+### Saída: DOT e resumos, **sem PNG**
+
+A árvore final do dataset tem centenas de folhas e ficaria ilegível como
+imagem. Por isso a ferramenta grava:
+
+- `<prefixo>.<algoritmo>.dot` — a árvore em Graphviz DOT, inspecionável com
+  `dot -Tsvg` sob demanda;
+- `<prefixo>.<algoritmo>.json` — resumo com as métricas e a lista de folhas;
+- `<prefixo>.<algoritmo>.tsv` — a lista de folhas em colunas.
+
+**Nenhum PNG é gerado.**
+
+Nos rótulos, as folhas mostram o byte e o código binário; os nós internos
+mostram `Σ peso` e a lista de bytes que cobrem; o **O-node** aparece com o
+seu código de escape e a legenda `símbolos ainda não vistos`. As arestas não
+carregam rótulos de bit.
+
+
+### Animação SVG (SMIL)
+
+A árvore de Huffman adaptativo pode ser animada com o gerador embutido. Ele
+captura a árvore após cada símbolo processado, renderiza cada frame com
+Graphviz (`dot -Tsvg`) e monta um único arquivo SVG autocontido usando SMIL
+(`<animate>`) — sem JavaScript e sem PNG.
+
+```bash
+python3 adaptive_animation.py --codec vitter --text "aa bbb c" \
+    --out ./tmp/anim_vitter.svg --frame-ms 800
+
+# Gerar ambas as animações
+python3 adaptive_animation.py --codec all --text "aa bbb c" \
+    --out ./tmp/anim.svg --frame-ms 800
+```
+
+- `--codec` — `fgk`, `vitter` ou `all` (padrão: `vitter`)
+- `--text` — texto de entrada (padrão: `"aa bbb c"`)
+- `--out` — caminho do arquivo SVG de saída. O padrão grava em `./tmp/`
+- `--frame-ms` — duração de cada frame em milissegundos (padrão: `1500`)
+
+Abra o arquivo gerado em qualquer navegador que suporte animações SVG/SMIL
+(Chrome, Firefox, Edge, Safari). O vídeo mostra a árvore reconstruindo-se
+símbolo a símbolo: nós surgem, pesos crescem e o O-node se divide à medida
+que novos bytes aparecem.
+
+### Uso
+
+```bash
+# 100 documentos de português (padrão), 20 000 caracteres por documento
+python3 adaptive_dataset.py
+
+# Outro idioma, mais documentos, prefixo de saída próprio
+python3 adaptive_dataset.py -c deu_Latn --max-docs 500 -o arvore_de
+
+# Só um dos algoritmos
+python3 adaptive_dataset.py -a vitter
+```
+
+### Opções
+
+| Opção | Descrição |
+|---|---|
+| `-c`, `--config` | Configuração do dataset. Padrão: `por_Latn`. |
+| `-a`, `--algorithm` | `fgk`, `vitter` ou `all`. Padrão: `all`. |
+| `-o`, `--output` | Prefixo dos artefatos. Padrão: `adaptive_<config>`. |
+| `--max-docs` | Máximo de documentos lidos. Padrão: `100`. |
+| `--max-chars` | Máximo de caracteres por documento. Padrão: `20000`. |
+| `-h`, `--help` | Mostra a ajuda. |
+
+Os 20 configs disponíveis: `rus_Cyrl`, `cmn_Hani`, `deu_Latn`, `jpn_Jpan`,
+`spa_Latn`, `fra_Latn`, `ita_Latn`, `por_Latn`, `pol_Latn`, `nld_Latn`,
+`ind_Latn`, `tur_Latn`, `ces_Latn`, `arb_Arab`, `fas_Arab`, `hun_Latn`,
+`swe_Latn`, `ell_Grek`, `dan_Latn`, `vie_Latn`.
+
+### Convenções de linha de comando
+
+- **stdout** recebe os caminhos absolutos dos artefatos gerados.
+- **stderr** recebe o relatório: documentos lidos, bytes, tabela de compressão
+  (FGK, Vitter e Huffman estático) e os bits de escape.
+- Código de saída: `0` sucesso, `1` erro de execução, `2` uso inválido.
+
+### Exemplo de saída
+
+```text
+dataset: epfml/FineWeb2-HQ config=por_Latn
+documentos: 5  caracteres: 6726  bytes UTF-8: 6872
+
+compressao (bytes UTF-8, escape do O-node incluido):
+alg     bits   bits/char  bits/byte  taxa    alt  EPL  distintos
+------  -----  ---------  ---------  ------  ---  ---  --------
+fgk     32475  4.828      4.726      1.693x  14   833  90
+vitter  32370  4.813      4.710      1.698x  13   830  90
+static  35134  5.224      5.113      1.565x  -    -    90
+
+escape (bits extras para simbolos novos):
+  fgk: 720 bits
+  vitter: 702 bits
+```
+
+### Streaming
+
+O dataset tem centenas de gigabytes. A leitura é feita com
+`load_dataset(..., streaming=True)`, documento a documento, e o texto é
+acumulado em memória até os limites configurados — nada é baixado inteiro.
+
+### Validação
+
+Os algoritmos são conferidos contra os resultados publicados na literatura:
+
+| Ensemble | FGK | Vitter | Huffman estático |
+|---|---|---|---|
+| `aa bbb cccc ddddd eeeeee fffffffgggggggg` | 129 bits | 124 bits | 117 bits |
+| `e eae de eabe eae dcf` | 47 bits | 47 bits | 53 bits |
+
+Além dos bits, a suíte de testes reproduz a Fig. 4.1 e a Fig. 4.5 da
+survey *Data Compression* de Hirschberg: depois de `aa bbb c`, a árvore do
+Vitter tem altura 3 e EPL 12, contra altura 4 e EPL 14 do FGK; o segundo
+`c` é codificado como `001` pelo Vitter e `1101` pelo FGK.
+
+```bash
+python3 -m pytest -q
+```
+
+## Requisitos
+
+```bash
+pip install graphviz transformers datasets
+sudo apt install graphviz   # binário `dot` do sistema
+```
+
+## Licença
+
+MIT — veja [LICENSE](LICENSE).
+
+
+
+================================================
+FILE: adaptive_animation.py
+================================================
+#!/usr/bin/env python3
+"""
+Gerador de animação SVG (SMIL) do algoritmo adaptativo de Huffman.
+
+Uso:
+  python3 adaptive_animation.py [--codec fgk|vitter|all] \
+                                [--text TEXTO] \
+                                [--out ANIMACAO.svg]
+
+O gerador captura a árvore de Huffman após cada símbolo processado, renderiza
+cada árvore com Graphviz (``dot -Tsvg``) e monta um SVG animado que mostra a
+evolução da árvore símbolo a símbolo.
+
+Nenhuma biblioteca externa além do ``graphviz`` (binário ``dot``) é usada.
+"""
+import argparse
+import base64
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from adaptive_huffman import FGKCodec, VitterCodec, tree_to_dot
+
+
+def render_svg_dot(dot_text: str) -> str:
+    """Convert DOT text to SVG using the local ``dot`` binary."""
+    result = subprocess.run(
+        ["dot", "-Tsvg"],
+        input=dot_text,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"dot failed: {result.stderr}")
+    svg = result.stdout
+    # Remove the XML declaration so we can embed it inside another SVG.
+    return svg.split(">", 1)[1].lstrip()
+
+
+def collect_snapshots(codec, text: bytes):
+    """Encode *text* and return a list of exported trees after each symbol."""
+    snapshots = []
+
+    def step(codec, symbol, stats):
+        snapshots.append(codec.export_tree())
+
+    codec.encode(text, step_callback=step)
+    return snapshots
+
+
+def build_animation(snapshots, viewbox: str, frame_ms: int) -> str:
+    """Mount an SVG document that cycles through *snapshots*."""
+    total_ms = frame_ms * len(snapshots)
+    frames = []
+
+    for index, tree in enumerate(snapshots):
+        dot = tree_to_dot(tree, f"frame_{index}")
+        svg_inner = render_svg_dot(dot)
+        b64 = base64.b64encode(svg_inner.encode("utf-8")).decode("ascii")
+
+        frames.append(
+            f'  <g id="frame_{index}" opacity="0">\n'
+            f'    <image xlink:href="data:image/svg+xml;base64,{b64}" '
+            f'width="100%" height="100%"/>\n'
+            f'    <animate attributeName="opacity"\n'
+            f'             values="0;1;1;0"\n'
+            f'             dur="{total_ms}s"\n'
+            f'             begin="{index * frame_ms / 1000.0}s"\n'
+            f'             keyTimes="0;{1/(len(snapshots)-1) if len(snapshots)>1 else 1};'
+            f'{(len(snapshots)-1)/(len(snapshots)-1) if len(snapshots)>1 else 1};1"\n'
+            f'             fill="freeze"/>\n'
+            f"  </g>\n"
+        )
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg"\n'
+        f'     xmlns:xlink="http://www.w3.org/1999/xlink"\n'
+        f'     width="100%" height="100%"\n'
+        f'     viewBox="{viewbox}"\n'
+        f'     style="background:#fff; font-family:monospace">\n'
+        f'{"".join(frames)}'
+        f"</svg>\n"
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="adaptive_animation.py",
+        description="Gera uma animação SVG (SMIL) do Huffman adaptativo.",
+    )
+    parser.add_argument(
+        "--codec",
+        default="vitter",
+        choices=["fgk", "vitter", "all"],
+        help="codec a animar (padrão: %(default)s)",
+    )
+    parser.add_argument(
+        "--text",
+        default="aa bbb c",
+        help="texto a animar (padrão: %(default)s)",
+    )
+    parser.add_argument(
+        "--out",
+        default="./tmp/adaptive_huffman.svg",
+        help="arquivo SVG de saída (padrão: %(default)s). Use caminho relativo ao repositório, ex.: ./tmp/anim.svg",
+    )
+    parser.add_argument(
+        "--frame-ms",
+        type=int,
+        default=1500,
+        help="tempo de cada frame em ms (padrão: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+
+    Path("./tmp").mkdir(parents=True, exist_ok=True)
+
+    codecs = {"fgk": FGKCodec, "vitter": VitterCodec}
+    chosen = [args.codec] if args.codec != "all" else ["fgk", "vitter"]
+    data = args.text.encode("utf-8")
+    output = Path(args.out)
+
+    with output.open("w", encoding="utf-8") as fh:
+        for name in chosen:
+            codec = codecs[name]()
+            snapshots = collect_snapshots(codec, data)
+            if not snapshots:
+                continue
+
+            # Render the first snapshot to determine viewBox.
+            dot = tree_to_dot(snapshots[0], "first")
+            svg_inner = render_svg_dot(dot)
+
+            if 'viewBox="' not in svg_inner:
+                raise RuntimeError("No viewBox in generated SVG")
+            start = svg_inner.index('viewBox="') + len('viewBox="')
+            end = svg_inner.index('"', start)
+            viewbox = svg_inner[start:end]
+
+            fh.write(f"<!-- {name.upper()} animation -->\n")
+            fh.write(build_animation(snapshots, viewbox, args.frame_ms))
+
+    print(str(output.resolve()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+================================================
+FILE: adaptive_dataset.py
+================================================
+#!/usr/bin/env python3
+"""
+adaptive_dataset - Huffman adaptativo (FGK e Vitter) sobre o FineWeb2-HQ.
+
+Consome o dataset `epfml/FineWeb2-HQ` por streaming, codifica os textos em
+UTF-8 (nivel de byte) com os algoritmos FGK e Vitter, e grava a arvore final
+em DOT mais um resumo em JSON e TSV. Nao gera PNG: a arvore do dataset e
+grande demais para ser renderizada.
+
+Uso:
+  adaptive_dataset.py [-c CONFIG] [-a ALGORITMO] [-o SAIDA]
+                      [--max-docs N] [--max-chars N]
+
+  -c, --config    Configuracao do dataset (padrao: por_Latn).
+  -a, --algorithm Algoritmo: fgk, vitter ou all (padrao: all).
+  -o, --output   Prefixo dos artefatos (padrao: adaptive_<config>).
+      --max-docs Numero maximo de documentos (padrao: 100).
+      --max-chars Numero maximo de caracteres por documento (padrao: 20000).
+  -h, --help     Mostra esta ajuda.
+
+Convencoes:
+  - stdout recebe os caminhos absolutos dos artefatos gerados; relatorios e
+    diagnosticos vao para stderr.
+  - Codigo de saida: 0 sucesso, 1 erro de execucao, 2 uso invalido.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+PROG = "adaptive_dataset.py"
+
+DATASET = "epfml/FineWeb2-HQ"
+
+CONFIGS = [
+    "rus_Cyrl", "cmn_Hani", "deu_Latn", "jpn_Jpan", "spa_Latn", "fra_Latn",
+    "ita_Latn", "por_Latn", "pol_Latn", "nld_Latn", "ind_Latn", "tur_Latn",
+    "ces_Latn", "arb_Arab", "fas_Arab", "hun_Latn", "swe_Latn", "ell_Grek",
+    "dan_Latn", "vie_Latn",
+]
+
+
+def die(message: str, code: int = 1):
+    sys.stderr.write(f"{PROG}: {message}\n")
+    sys.exit(code)
+
+
+def load_texts(config: str, max_docs: int, max_chars: int):
+    """Le os textos do dataset por streaming."""
+    try:
+        from datasets import load_dataset
+    except ModuleNotFoundError:
+        die("modulo 'datasets' ausente. Instale com: pip install datasets")
+
+    try:
+        dataset = load_dataset(DATASET, config, split="train", streaming=True)
+    except Exception as exc:
+        die(f"falha ao abrir o dataset '{DATASET}' (config '{config}'): {exc}")
+
+    texts = []
+    total_chars = 0
+    try:
+        for example in dataset:
+            text = example.get("text") or ""
+            if max_chars > 0:
+                text = text[:max_chars]
+            if not text:
+                continue
+            texts.append(text)
+            total_chars += len(text)
+            if max_docs > 0 and len(texts) >= max_docs:
+                break
+    except Exception as exc:
+        die(f"falha ao ler o dataset: {exc}")
+
+    if not texts:
+        die(f"nenhum documento lido do config '{config}'")
+    return texts, total_chars
+
+
+def static_huffman_bits(data: bytes) -> tuple[int, dict[int, str]]:
+    """Huffman estatico de duas passagens, para comparacao."""
+    if not data:
+        return 0, {}
+
+    frequencies: dict[int, int] = {}
+    for byte in data:
+        frequencies[byte] = frequencies.get(byte, 0) + 1
+
+    import heapq
+
+    counter = 0
+    heap: list[tuple[int, int, object]] = []
+    nodes: dict[int, tuple[int, int | None, int | None]] = {}
+
+    for byte, frequency in frequencies.items():
+        nodes[counter] = (frequency, byte, None)
+        heap.append((frequency, counter, counter))
+        counter += 1
+
+    while len(heap) > 1:
+        left_weight, _, left_id = heapq.heappop(heap)
+        right_weight, _, right_id = heapq.heappop(heap)
+        nodes[counter] = (left_weight + right_weight, None, (left_id, right_id))
+        heap.append((nodes[counter][0], counter, counter))
+        counter += 1
+
+    root_id = heap[0][2]
+    codes: dict[int, str] = {}
+
+    def walk(node_id: int, prefix: str) -> None:
+        weight, symbol, children = nodes[node_id]
+        if children is None:
+            codes[symbol] = prefix
+            return
+        walk(children[0], prefix + "0")
+        walk(children[1], prefix + "1")
+
+    walk(root_id, "")
+    total = sum(len(codes[byte]) for byte in data)
+    return total, codes
+
+
+def write_artifacts(prefix: Path, algorithm: str, tree, stats, codes, metadata):
+    """Grava o DOT, o JSON e o TSV da arvore final."""
+    from adaptive_huffman import tree_to_dot
+
+    dot_path = prefix.with_name(prefix.name + f".{algorithm}.dot")
+    json_path = prefix.with_name(prefix.name + f".{algorithm}.json")
+    tsv_path = prefix.with_name(prefix.name + f".{algorithm}.tsv")
+
+    dot_path.write_text(tree_to_dot(tree, algorithm), encoding="utf-8")
+
+    leaf_rows = []
+    codes_sorted = sorted(codes.items(), key=lambda item: (len(item[1]), item[0]))
+    for symbol, code in codes_sorted:
+        leaf_rows.append({
+            "symbol": symbol,
+            "symbol_display": chr(symbol) if 32 <= symbol < 127 else f"0x{symbol:02X}",
+            "code": code,
+            "code_length": len(code),
+        })
+
+    summary = dict(metadata)
+    summary.update(stats.as_dict())
+    summary["leaves"] = leaf_rows
+    json_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+                         encoding="utf-8")
+
+    lines = ["algorithm\tsymbol\tsymbol_display\tcode\tcode_length"]
+    for row in leaf_rows:
+        lines.append(
+            f"{algorithm}\t{row['symbol']}\t{row['symbol_display']}\t"
+            f"{row['code']}\t{row['code_length']}"
+        )
+    tsv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return dot_path, json_path, tsv_path
+
+
+def report_table(rows, header, stream):
+    widths = [len(item) for item in header]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(str(cell)))
+    fmt = "  ".join(f"{{:<{width}}}" for width in widths)
+    stream.write(fmt.format(*header) + "\n")
+    stream.write("  ".join("-" * width for width in widths) + "\n")
+    for row in rows:
+        stream.write(fmt.format(*[str(cell) for cell in row]) + "\n")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Huffman adaptativo (FGK/Vitter) sobre o FineWeb2-HQ, via streaming.",
+        epilog=f"Configs: {', '.join(CONFIGS)}",
+    )
+    parser.add_argument("-c", "--config", default="por_Latn",
+                        help="config do dataset (padrao: %(default)s)")
+    parser.add_argument("-a", "--algorithm", default="all",
+                        choices=["fgk", "vitter", "all"],
+                        help="algoritmo adaptativo (padrao: %(default)s)")
+    parser.add_argument("-o", "--output", default=None,
+                        help="prefixo dos artefatos (padrao: adaptive_<config>)")
+    parser.add_argument("--max-docs", type=int, default=100,
+                        help="maximo de documentos (padrao: %(default)s)")
+    parser.add_argument("--max-chars", type=int, default=20000,
+                        help="maximo de caracteres por documento (padrao: %(default)s)")
+    args = parser.parse_args(argv)
+
+    if args.config not in CONFIGS:
+        die(f"config invalido '{args.config}'. Use um de: {', '.join(CONFIGS)}", 2)
+    if args.max_docs < 0 or args.max_chars < 0:
+        die("--max-docs e --max-chars nao podem ser negativos", 2)
+
+    texts, total_chars = load_texts(args.config, args.max_docs, args.max_chars)
+    payload = "".join(texts).encode("utf-8")
+    total_bytes = len(payload)
+
+    sys.stderr.write(f"dataset: {DATASET} config={args.config}\n")
+    sys.stderr.write(f"documentos: {len(texts)}  caracteres: {total_chars}  "
+                     f"bytes UTF-8: {total_bytes}\n\n")
+
+    from adaptive_huffman import FGKCodec, VitterCodec
+
+    algorithms = ["fgk", "vitter"] if args.algorithm == "all" else [args.algorithm]
+    codecs = {"fgk": FGKCodec, "vitter": VitterCodec}
+
+    prefix = Path(args.output) if args.output else Path(f"adaptive_{args.config}")
+    prefix = prefix.with_suffix("")
+
+    metadata = {
+        "dataset": DATASET,
+        "config": args.config,
+        "documents": len(texts),
+        "characters": total_chars,
+        "bytes": total_bytes,
+    }
+
+    results = []
+    artifacts = []
+    for algorithm in algorithms:
+        codec = codecs[algorithm]()
+        bits, stats = codec.encode(payload)
+        decoded = codecs[algorithm]().decode(bits)
+        if decoded != payload:
+            die(f"falha no round-trip do algoritmo {algorithm}", 1)
+
+        tree = codec.export_tree()
+        codes = codec.leaf_codes()
+        paths = write_artifacts(prefix, algorithm, tree, stats, codes, metadata)
+        artifacts.extend(paths)
+
+        fixed_bits = total_bytes * 8
+        results.append({
+            "algorithm": algorithm,
+            "total_bits": stats.total_bits,
+            "tree_bits": stats.tree_bits,
+            "escape_bits": stats.escape_bits,
+            "bits_per_char": stats.total_bits / total_chars if total_chars else 0,
+            "bits_per_byte": stats.total_bits / total_bytes if total_bytes else 0,
+            "height": stats.tree_height,
+            "epl": stats.external_path_length,
+            "distinct": stats.distinct_symbols,
+            "ratio": fixed_bits / stats.total_bits if stats.total_bits else 0,
+        })
+
+    static_bits, _ = static_huffman_bits(payload)
+    fixed_bits = total_bytes * 8
+
+    rows = []
+    for result in results:
+        rows.append([
+            result["algorithm"],
+            result["total_bits"],
+            f"{result['bits_per_char']:.3f}",
+            f"{result['bits_per_byte']:.3f}",
+            f"{result['ratio']:.3f}x",
+            result["height"],
+            result["epl"],
+            result["distinct"],
+        ])
+    rows.append([
+        "static",
+        static_bits,
+        f"{static_bits / total_chars:.3f}" if total_chars else "-",
+        f"{static_bits / total_bytes:.3f}" if total_bytes else "-",
+        f"{fixed_bits / static_bits:.3f}x" if static_bits else "-",
+        "-",
+        "-",
+        len(set(payload)),
+    ])
+
+    sys.stderr.write("compressao (bytes UTF-8, escape do O-node incluido):\n")
+    report_table(rows, ["alg", "bits", "bits/char", "bits/byte", "taxa", "alt",
+                        "EPL", "distintos"], sys.stderr)
+
+    sys.stderr.write("\nescape (bits extras para simbolos novos):\n")
+    for result in results:
+        sys.stderr.write(f"  {result['algorithm']}: {result['escape_bits']} bits\n")
+
+    for path in artifacts:
+        sys.stdout.write(f"{path.resolve()}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+================================================
+FILE: adaptive_huffman.py
+================================================
+"""Adaptive (dynamic) Huffman coding: FGK and Vitter Algorithm A.
+
+Both codecs encode a byte stream in a single pass, keeping an evolving
+Huffman tree.  The encoder and the decoder rebuild the same tree from the
+bit stream alone, so no tree has to be transmitted.
+
+References
+----------
+FGK
+    Faller, Gallager and Knuth, as described by Vitter, "Design and Analysis
+    of Dynamic Huffman Codes", JACM 34(4):825-845 (1987), section 2.
+Vitter
+    Vitter, "Algorithm 673: Dynamic Huffman Coding", ACM TOMS 15(2):158-167
+    (1989).  The implementation follows the Pascal code of that paper: a
+    "floating tree" with explicit node numbers and blocks of nodes sharing
+    weight and leaf/internal kind.
+"""
+
+from __future__ import annotations
+
+import html
+from dataclasses import dataclass, field
+from typing import Iterable
+
+__all__ = [
+    "AdaptiveCodec",
+    "FGKCodec",
+    "VitterCodec",
+    "CodecStats",
+    "bit_string",
+    "bits_to_bytes",
+    "bytes_to_bits",
+]
+
+
+@dataclass
+class TreeNode:
+    """One node of an exported tree."""
+
+    identifier: str
+    weight: int
+    label: str
+    is_leaf: bool
+    code: str = ""
+    detail: str = ""
+    children: list["TreeNode"] = field(default_factory=list)
+
+
+def _display_byte(value: int) -> str:
+    """Human readable label for a byte value."""
+    if 32 <= value < 127:
+        return chr(value)
+    return f"0x{value:02X}"
+
+
+def _escape_dot(text: str) -> str:
+    """Escape a label for use inside an HTML-like Graphviz attribute."""
+    return html.escape(text, quote=True)
+
+
+def _summarize(children: list[TreeNode], limit: int = 12) -> str:
+    """Readable summary of the leaves below an internal node.
+
+    Internal nodes carry the bytes they cover, so the tree can be read
+    without decoding the identifiers.
+    """
+    symbols: list[str] = []
+    stack = list(children)
+    while stack:
+        node = stack.pop()
+        if node.is_leaf:
+            symbols.append("…" if node.label == "O-node" else node.label)
+        else:
+            stack.extend(node.children)
+    symbols.sort(key=lambda item: (item == "…", item))
+    if len(symbols) > limit:
+        shown = " ".join(symbols[:limit]) + f" +{len(symbols) - limit}"
+    else:
+        shown = " ".join(symbols)
+    return f"[{shown}]"
+
+
+def tree_to_dot(root: TreeNode, name: str = "huffman") -> str:
+    """Render an exported tree as Graphviz DOT (no rendering to PNG)."""
+    lines = [
+        f"digraph {name} {{",
+        '  node [fontname="DejaVu Sans Mono", fontsize="10"];',
+        '  edge [fontname="DejaVu Sans Mono", fontsize="9", color="#78909c"];',
+    ]
+
+    def walk(node: TreeNode) -> None:
+        if node.is_leaf:
+            fill, border, font = "#e8f5e9", "#2e7d32", "#1b5e20"
+        else:
+            fill, border, font = "#fff3e0", "#ef6c00", "#e65100"
+        parts = [node.label]
+        if node.detail:
+            parts.append(node.detail)
+        if node.code:
+            parts.append(node.code)
+        label = "<br/>".join(_escape_dot(part) for part in parts)
+        lines.append(
+            f"  \"{_escape_dot(node.identifier)}\" [shape=box, style=\"filled,rounded\", "
+            f"fillcolor=\"{fill}\", color=\"{border}\", fontcolor=\"{font}\", "
+            f"label=\"{label}\"];"
+        )
+        for child in node.children:
+            lines.append(
+                f"  \"{_escape_dot(node.identifier)}\" -> "
+                f"\"{_escape_dot(child.identifier)}\";"
+            )
+            walk(child)
+
+    walk(root)
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# bit helpers
+# --------------------------------------------------------------------------
+
+def bit_string(bits: Iterable[int]) -> str:
+    """Render a sequence of 0/1 integers as a string."""
+    return "".join("1" if b else "0" for b in bits)
+
+
+def bytes_to_bits(data: bytes) -> str:
+    """Expand bytes into their binary representation (most significant bit first)."""
+    return "".join(format(b, "08b") for b in data)
+
+
+def bits_to_bytes(bits: str) -> bytes:
+    """Pack a binary string back into bytes; the length must be a multiple of 8."""
+    if len(bits) % 8:
+        raise ValueError(f"bit string of length {len(bits)} is not byte aligned")
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+
+
+# --------------------------------------------------------------------------
+# shared statistics
+# --------------------------------------------------------------------------
+
+@dataclass
+class CodecStats:
+    """Compression figures collected while encoding."""
+
+    algorithm: str
+    symbols: int = 0
+    distinct_symbols: int = 0
+    tree_bits: int = 0
+    escape_bits: int = 0
+    tree_height: int = 0
+    external_path_length: int = 0
+
+    @property
+    def total_bits(self) -> int:
+        return self.tree_bits + self.escape_bits
+
+    def as_dict(self) -> dict:
+        return {
+            "algorithm": self.algorithm,
+            "symbols": self.symbols,
+            "distinct_symbols": self.distinct_symbols,
+            "tree_bits": self.tree_bits,
+            "escape_bits": self.escape_bits,
+            "total_bits": self.total_bits,
+            "tree_height": self.tree_height,
+            "external_path_length": self.external_path_length,
+        }
+
+
+class AdaptiveCodec:
+    """Common interface for the adaptive Huffman codecs."""
+
+    name = "base"
+
+    def encode(self, data: bytes) -> tuple[str, CodecStats]:
+        raise NotImplementedError
+
+    def decode(self, bits: str) -> bytes:
+        raise NotImplementedError
+
+    # -- reporting ---------------------------------------------------------
+
+    def leaf_codes(self) -> dict[int, str]:
+        """Map symbol -> code for every symbol present in the current tree."""
+        raise NotImplementedError
+
+    def tree_height(self) -> int:
+        raise NotImplementedError
+
+    def external_path_length(self) -> int:
+        raise NotImplementedError
+
+    def _finalize(self, stats: CodecStats) -> CodecStats:
+        stats.tree_height = self.tree_height()
+        stats.external_path_length = self.external_path_length()
+        return stats
+
+
+# --------------------------------------------------------------------------
+# FGK
+# --------------------------------------------------------------------------
+
+class _FGKNode:
+    """A node of the FGK tree.
+
+    Identity comparison is deliberate: the nodes form a cycle through their
+    parent links, so structural equality would recurse forever.
+    """
+
+    __slots__ = ("weight", "symbol", "is_nyt", "parent", "left", "right")
+
+    def __init__(
+        self,
+        weight: int,
+        symbol: int | None = None,
+        is_nyt: bool = False,
+        parent: "_FGKNode | None" = None,
+        left: "_FGKNode | None" = None,
+        right: "_FGKNode | None" = None,
+    ) -> None:
+        self.weight = weight
+        self.symbol = symbol
+        self.is_nyt = is_nyt
+        self.parent = parent
+        self.left = left
+        self.right = right
+
+    @property
+    def is_leaf(self) -> bool:
+        return self.left is None and self.right is None
+
+
+class FGKCodec(AdaptiveCodec):
+    """Faller-Gallager-Knuth adaptive Huffman coding.
+
+    The tree is kept in the *sibling property* ordering: nodes are listed in
+    nondecreasing weight order and each pair of consecutive entries is a
+    sibling pair.  ``_nodes[0]`` is therefore the "highest numbered" node of
+    the listing (the one whose weight is incremented last), matching the
+    numbering used by the original algorithm.
+    """
+
+    name = "fgk"
+
+    def __init__(self, alphabet_size: int = 256) -> None:
+        self.alphabet_size = alphabet_size
+        self._nyt = _FGKNode(weight=0, is_nyt=True)
+        self._root = self._nyt
+        self._nodes: list[_FGKNode] = []
+        self._leaves: dict[int, _FGKNode] = {}
+
+    # -- tree plumbing -----------------------------------------------------
+
+    def _code_for(self, node: _FGKNode) -> str:
+        """Path from the root to ``node``; left child is 0, right child is 1."""
+        bits: list[str] = []
+        current = node
+        while current.parent is not None:
+            parent = current.parent
+            bits.append("0" if parent.left is current else "1")
+            current = parent
+        return "".join(reversed(bits))
+
+    def _swap(self, first: _FGKNode, second: _FGKNode) -> None:
+        """Exchange the positions of two nodes in the tree and in the list.
+
+        Both nodes share a weight and sit at the same level, so each one
+        takes over the slot the other one occupied.
+        """
+        i = self._node_index(first)
+        j = self._node_index(second)
+        self._nodes[i], self._nodes[j] = self._nodes[j], self._nodes[i]
+
+        first_parent = first.parent
+        second_parent = second.parent
+        first.parent = second_parent
+        second.parent = first_parent
+
+        if first.parent is None:
+            self._root = first
+        elif first.parent.left is second:
+            first.parent.left = first
+        else:
+            first.parent.right = first
+
+        if second.parent is None:
+            self._root = second
+        elif second.parent.left is first:
+            second.parent.left = second
+        else:
+            second.parent.right = second
+
+
+    def _node_index(self, node: _FGKNode) -> int:
+        """Position of ``node`` in the listing, compared by identity."""
+        for index, candidate in enumerate(self._nodes):
+            if candidate is node:
+                return index
+        raise ValueError("node is not part of the listing")
+
+    def _highest_numbered(self, node: _FGKNode) -> _FGKNode:
+        """Last node of the listing that shares ``node``'s weight."""
+        weight = node.weight
+        for candidate in reversed(self._nodes):
+            if candidate.weight == weight:
+                return candidate
+        return node
+
+    def _insert(self, symbol: int) -> None:
+        """Add ``symbol`` to the tree and update the weights along its path.
+
+        The tree is maintained in sibling-property order: ``_nodes`` lists the
+        nodes in nondecreasing weight order.  When a node's weight grows it
+        may have to be exchanged with the last node of the same weight, which
+        is the "highest numbered" node of that weight class.
+        """
+        leaf = self._leaves.get(symbol)
+        if leaf is None:
+            spawn = _FGKNode(weight=1, symbol=symbol)
+            internal = _FGKNode(
+                weight=1,
+                parent=self._nyt.parent,
+                left=self._nyt,
+                right=spawn,
+            )
+            spawn.parent = internal
+            self._nyt.parent = internal
+
+            if internal.parent is not None:
+                if internal.parent.left is self._nyt:
+                    internal.parent.left = internal
+                else:
+                    internal.parent.right = internal
+            else:
+                self._root = internal
+
+            self._nodes.insert(0, internal)
+            self._nodes.insert(0, spawn)
+            self._leaves[symbol] = spawn
+            node = internal.parent
+        else:
+            node = leaf
+
+        while node is not None:
+            highest = self._highest_numbered(node)
+            if (
+                highest is not node
+                and highest.parent is not node
+                and node.parent is not highest
+            ):
+                self._swap(node, highest)
+            node.weight += 1
+            node = node.parent
+
+    # -- public API --------------------------------------------------------
+
+    def encode(self, data: bytes, step_callback=None) -> tuple[str, CodecStats]:
+        """Encode *data*.
+
+        ``step_callback`` (if provided) is called after each symbol is
+        processed with ``(codec, symbol, stats)`` so that callers can record
+        intermediate snapshots (e.g. for animation).  The callback must **not**
+        modify the codec state.
+        """
+        stats = CodecStats(algorithm=self.name)
+        out: list[str] = []
+        for byte in data:
+            stats.symbols += 1
+            leaf = self._leaves.get(byte)
+            if leaf is None:
+                # The O-node is the whole tree until the first symbol arrives;
+                # its code is a single bit, as in the original algorithm.
+                code = "0" if self._root is self._nyt else self._code_for(self._nyt)
+                out.append(code)
+                out.append(format(byte, "08b"))
+                stats.escape_bits += 8
+            else:
+                code = self._code_for(leaf)
+                out.append(code)
+            stats.tree_bits += len(code)
+            self._insert(byte)
+            if step_callback:
+                step_callback(self, byte, stats)
+
+        stats.distinct_symbols = len(self._leaves)
+        return "".join(out), self._finalize(stats)
+
+    def decode(self, bits: str) -> bytes:
+        result = bytearray()
+        position = 0
+        total = len(bits)
+        while position < total:
+            node = self._root
+            while not node.is_leaf:
+                if position >= total:
+                    raise ValueError("truncated bit stream")
+                node = node.right if bits[position] == "1" else node.left
+                position += 1
+
+            if node.is_nyt:
+                if self._root is self._nyt:
+                    # Leading bit of the very first escape.
+                    if position >= total:
+                        raise ValueError("truncated escape sequence")
+                    position += 1
+                if position + 8 > total:
+                    raise ValueError("truncated escape sequence")
+                symbol = int(bits[position:position + 8], 2)
+                position += 8
+            else:
+                symbol = node.symbol
+            result.append(symbol)
+            self._insert(symbol)
+        return bytes(result)
+
+
+    # -- reporting ---------------------------------------------------------
+
+    def leaf_codes(self) -> dict[int, str]:
+        return {symbol: self._code_for(leaf) for symbol, leaf in self._leaves.items()}
+
+    def tree_height(self) -> int:
+        def walk(node: _FGKNode) -> int:
+            if node.is_leaf:
+                return 0
+            return 1 + max(walk(node.left), walk(node.right))
+
+        return walk(self._root)
+
+    def external_path_length(self) -> int:
+        """Sum of the depths of all leaves, the O-node included.
+
+        This is the ``SUM l(i)`` of the literature: the O-node is a leaf of
+        the tree and therefore contributes to the sum.
+        """
+        total = 0
+
+        def walk(node: _FGKNode, depth: int) -> None:
+            nonlocal total
+            if node.is_leaf:
+                total += depth
+                return
+            walk(node.left, depth + 1)
+            walk(node.right, depth + 1)
+
+        walk(self._root, 0)
+        return total
+
+    def export_tree(self) -> TreeNode:
+        """Materialise the tree in the common export format."""
+        counter = [0]
+
+        def walk(node: _FGKNode) -> TreeNode:
+            counter[0] += 1
+            identifier = f"n{counter[0]}"
+            if node.is_leaf:
+                if node.is_nyt:
+                    label = "O-node"
+                    detail = "símbolos ainda não vistos"
+                else:
+                    label = _display_byte(node.symbol)
+                    detail = ""
+                code = self._code_for(node)
+                return TreeNode(identifier, node.weight, label, True, code, detail)
+            children = [walk(node.left), walk(node.right)]
+            return TreeNode(identifier, node.weight, f"Σ {node.weight}", False,
+                            detail=_summarize(children),
+                            children=children)
+
+        return walk(self._root)
+
+
+# --------------------------------------------------------------------------
+# Vitter Algorithm A (ACM Algorithm 673)
+# --------------------------------------------------------------------------
+
+class VitterCodec(AdaptiveCodec):
+    """Vitter's Algorithm A, implemented as the floating tree of Algorithm 673.
+
+    Nodes carry *explicit* numbers: leaves are ``1..n`` and internal nodes are
+    ``n+1..2n-1``.  Nodes that share a weight and are both leaves or both
+    internal form a *block*; blocks are kept in a circular list ordered by
+    increasing weight, with the leaf block of a weight preceding its internal
+    block.  This ordering is what maintains Vitter's invariant (*), under
+    which the tree minimises both the external path length and the height.
+
+    The tree itself is never materialised: parent and child relations are
+    recovered from the block metadata, which is what lets a node slide over a
+    whole block in constant time.
+    """
+
+    name = "vitter"
+
+    def __init__(self, alphabet_size: int = 256) -> None:
+        self.n = alphabet_size
+        self._initialize()
+
+    # -- initialization ----------------------------------------------------
+
+    def _initialize(self) -> None:
+        n = self.n
+        self.z = 2 * n - 1
+        self.m = 0
+        self.e = 0
+        self.r = -1
+
+        size = self.z + 1
+        self.alpha = [0] * (n + 1)
+        self.rep = [0] * (n + 1)
+        self.block = [0] * size
+        self.weight = [0] * size
+        self.parent = [0] * size
+        self.parity = [0] * size
+        self.rt_child = [0] * size
+        self.first = [0] * size
+        self.last = [0] * size
+        self.prev_block = [0] * size
+        self.next_block = [0] * size
+
+        for i in range(1, n + 1):
+            self.m += 1
+            self.r += 1
+            if 2 * self.r == self.m:
+                self.e += 1
+                self.r = 0
+            self.alpha[i] = i
+            self.rep[i] = i
+
+        # Block 1 holds the O-node (node n) and is the only block in use.
+        self.block[n] = 1
+        self.prev_block[1] = 1
+        self.next_block[1] = 1
+        self.weight[1] = 0
+        self.first[1] = n
+        self.last[1] = n
+        self.parity[1] = 0
+        self.parent[1] = 0
+
+        self.avail_block = 2
+        for i in range(self.avail_block, self.z):
+            self.next_block[i] = i + 1
+        self.next_block[self.z] = 0
+
+    # -- block helpers -----------------------------------------------------
+
+    def _new_block(self) -> int:
+        b = self.avail_block
+        self.avail_block = self.next_block[b]
+        return b
+
+    def _free_block(self, b: int) -> None:
+        self.next_block[b] = self.avail_block
+        self.avail_block = b
+
+    def _find_child(self, node: int, parity: int) -> int:
+        """Left (parity 0) or right (parity 1) child of internal ``node``."""
+        delta = 2 * (self.first[self.block[node]] - node) + 1 - parity
+        right = self.rt_child[self.block[node]]
+        gap = right - self.last[self.block[right]]
+        if delta <= gap:
+            return right - delta
+        delta -= gap + 1
+        right = self.first[self.prev_block[self.block[right]]]
+        gap = right - self.last[self.block[right]]
+        if delta <= gap:
+            return right - delta
+        return self.first[self.prev_block[self.block[right]]] - delta + gap + 1
+
+    def _interchange_leaves(self, first: int, second: int) -> None:
+        self.rep[self.alpha[first]] = second
+        self.rep[self.alpha[second]] = first
+        self.alpha[first], self.alpha[second] = self.alpha[second], self.alpha[first]
+
+    # -- update ------------------------------------------------------------
+
+    def _slide_and_increment(self, q: int) -> int:
+        """Increment the weight of ``q`` and return the node to process next.
+
+        ``q`` must be the first node of its block.  The node slides over the
+        next block when that would otherwise break invariant (*).
+        """
+        bq = self.block[q]
+        nbq = self.next_block[bq]
+        par = self.parent[bq]
+        old_parent = par
+        old_parity = self.parity[bq]
+        slide = False
+
+        if (
+            (q <= self.n and self.first[nbq] > self.n and self.weight[nbq] == self.weight[bq])
+            or (
+                q > self.n
+                and self.first[nbq] <= self.n
+                and self.weight[nbq] == self.weight[bq] + 1
+            )
+        ):
+            slide = True
+            old_parent = self.parent[nbq]
+            old_parity = self.parity[nbq]
+            if par > 0:
+                bpar = self.block[par]
+                if self.rt_child[bpar] == q:
+                    self.rt_child[bpar] = self.last[nbq]
+                elif self.rt_child[bpar] == self.first[nbq]:
+                    self.rt_child[bpar] = q
+                else:
+                    self.rt_child[bpar] += 1
+                if par != self.z and self.block[par + 1] != bpar:
+                    sibling_block = self.block[par + 1]
+                    if self.rt_child[sibling_block] == self.first[nbq]:
+                        self.rt_child[sibling_block] = q
+                    elif self.block[self.rt_child[sibling_block]] == nbq:
+                        self.rt_child[sibling_block] += 1
+            self.parent[nbq] = self.parent[nbq] - 1 + self.parity[nbq]
+            self.parity[nbq] = 1 - self.parity[nbq]
+            nbq = self.next_block[nbq]
+
+        if (
+            (
+                (q <= self.n and self.first[nbq] <= self.n)
+                or (q > self.n and self.first[nbq] > self.n)
+            )
+            and self.weight[nbq] == self.weight[bq] + 1
+        ):
+            # Merge q's block into the block of weight one higher.
+            self.block[q] = nbq
+            self.last[nbq] = q
+            if self.last[bq] == q:
+                self.next_block[self.prev_block[bq]] = self.next_block[bq]
+                self.prev_block[self.next_block[bq]] = self.prev_block[bq]
+                self._free_block(bq)
+            else:
+                if q > self.n:
+                    self.rt_child[bq] = self._find_child(q - 1, 1)
+                if self.parity[bq] == 0:
+                    self.parent[bq] -= 1
+                self.parity[bq] = 1 - self.parity[bq]
+                self.first[bq] = q - 1
+        elif self.last[bq] == q:
+            if slide:
+                self.prev_block[self.next_block[bq]] = self.prev_block[bq]
+                self.next_block[self.prev_block[bq]] = self.next_block[bq]
+                self.prev_block[bq] = self.prev_block[nbq]
+                self.next_block[bq] = nbq
+                self.prev_block[nbq] = bq
+                self.next_block[self.prev_block[bq]] = bq
+                self.parent[bq] = old_parent
+                self.parity[bq] = old_parity
+            self.weight[bq] += 1
+        else:
+            # q becomes the first node of a brand new block.
+            b = self._new_block()
+            self.block[q] = b
+            self.first[b] = q
+            self.last[b] = q
+            if q > self.n:
+                self.rt_child[b] = self.rt_child[bq]
+                self.rt_child[bq] = self._find_child(q - 1, 1)
+                if self.rt_child[b] == q - 1:
+                    self.parent[bq] = q
+                elif self.parity[bq] == 0:
+                    self.parent[bq] -= 1
+            elif self.parity[bq] == 0:
+                self.parent[bq] -= 1
+            self.first[bq] = q - 1
+            self.parity[bq] = 1 - self.parity[bq]
+            self.prev_block[b] = self.prev_block[nbq]
+            self.next_block[b] = nbq
+            self.prev_block[nbq] = b
+            self.next_block[self.prev_block[b]] = b
+            self.weight[b] = self.weight[bq] + 1
+            self.parent[b] = old_parent
+            self.parity[b] = old_parity
+
+        return old_parent if q <= self.n else par
+
+    def _update(self, letter: int) -> None:
+        """Update the tree after ``letter`` was coded."""
+        q = self.rep[letter]
+        leaf_to_increment = 0
+
+        if q <= self.m:
+            # A zero-weight letter becomes positive.
+            self._interchange_leaves(q, self.m)
+            if self.r == 0:
+                self.r = self.m // 2
+                if self.r > 0:
+                    self.e -= 1
+            self.m -= 1
+            self.r -= 1
+            q = self.m + 1
+            bq = self.block[q]
+            if self.m > 0:
+                # Split the O-node into an internal node with two children.
+                self.block[self.m] = bq
+                self.last[bq] = self.m
+                old_parent = self.parent[bq]
+                self.parent[bq] = self.m + self.n
+                self.parity[bq] = 1
+
+                b = self._new_block()
+                self.prev_block[b] = bq
+                self.next_block[b] = self.next_block[bq]
+                self.prev_block[self.next_block[bq]] = b
+                self.next_block[bq] = b
+                self.parent[b] = old_parent
+                self.parity[b] = 0
+                self.rt_child[b] = q
+                self.block[self.m + self.n] = b
+                self.weight[b] = 0
+                self.first[b] = self.m + self.n
+                self.last[b] = self.m + self.n
+                leaf_to_increment = q
+                q = self.m + self.n
+        else:
+            # Interchange q with the leader (first node) of its block.
+            self._interchange_leaves(q, self.first[self.block[q]])
+            q = self.first[self.block[q]]
+            if q == self.m + 1 and self.m > 0:
+                leaf_to_increment = q
+                q = self.parent[self.block[q]]
+
+        while q > 0:
+            q = self._slide_and_increment(q)
+
+        if leaf_to_increment != 0:
+            self._slide_and_increment(leaf_to_increment)
+
+    # -- coding ------------------------------------------------------------
+
+    def _encode_letter(self, letter: int) -> tuple[str, int]:
+        """Return the code of ``letter`` and the number of escape bits.
+
+        The code of the O-node comes first, followed by the bits that tell
+        which unused letter is meant.
+        """
+        q = self.rep[letter]
+        stack: list[int] = []
+        escape_bits = 0
+
+        if q <= self.m:
+            value = q - 1
+            if value < 2 * self.r:
+                width = self.e + 1
+            else:
+                value -= self.r
+                width = self.e
+            for _ in range(width):
+                stack.append(value % 2)
+                value //= 2
+            escape_bits = width
+            q = self.m
+            if self.m == self.n:
+                # The O-node is still the whole tree; its code is one bit.
+                stack.append(0)
+
+        root = self.n if self.m == self.n else self.z
+        while q != root:
+            block = self.block[q]
+            stack.append((self.first[block] - q + self.parity[block]) % 2)
+            q = self.parent[block] - (
+                self.first[block] - q + 1 - self.parity[block]
+            ) // 2
+
+        return "".join("1" if bit else "0" for bit in reversed(stack)), escape_bits
+
+    def _decode_letter(self, bits: str, position: int) -> tuple[int, int]:
+        """Decode one letter; returns the letter and the new position."""
+        q = self.n if self.m == self.n else self.z
+        while q > self.n:
+            if position >= len(bits):
+                raise ValueError("truncated bit stream")
+            q = self._find_child(q, 1 if bits[position] == "1" else 0)
+            position += 1
+
+        if q == self.m:
+            if self.m == self.n:
+                # The O-node was the whole tree; skip its one-bit code.
+                if position >= len(bits):
+                    raise ValueError("truncated escape sequence")
+                position += 1
+            value = 0
+            for _ in range(self.e):
+                if position >= len(bits):
+                    raise ValueError("truncated escape sequence")
+                value = 2 * value + (1 if bits[position] == "1" else 0)
+                position += 1
+            if value < self.r:
+                if position >= len(bits):
+                    raise ValueError("truncated escape sequence")
+                value = 2 * value + (1 if bits[position] == "1" else 0)
+                position += 1
+            else:
+                value += self.r
+            q = value + 1
+
+        return self.alpha[q], position
+
+    # -- public API --------------------------------------------------------
+
+    def encode(self, data: bytes, step_callback=None) -> tuple[str, CodecStats]:
+        """Encode *data*.
+
+        ``step_callback`` (if provided) is called after each symbol is
+        processed with ``(codec, symbol, stats)`` so that callers can record
+        intermediate snapshots (e.g. for animation).  The callback must **not**
+        modify the codec state.
+        """
+        stats = CodecStats(algorithm=self.name)
+        out: list[str] = []
+        for byte in data:
+            stats.symbols += 1
+            letter = byte + 1
+            code, escape_bits = self._encode_letter(letter)
+            out.append(code)
+            stats.tree_bits += len(code) - escape_bits
+            stats.escape_bits += escape_bits
+            self._update(letter)
+            if step_callback:
+                step_callback(self, byte, stats)
+
+        stats.distinct_symbols = self.n - self.m
+        return "".join(out), self._finalize(stats)
+
+    def decode(self, bits: str) -> bytes:
+        result = bytearray()
+        position = 0
+        while position < len(bits):
+            letter, position = self._decode_letter(bits, position)
+            result.append(letter - 1)
+            self._update(letter)
+        return bytes(result)
+
+    # -- reporting ---------------------------------------------------------
+
+    def leaf_codes(self) -> dict[int, str]:
+        """Codes of the symbols seen so far, in the current tree."""
+        codes: dict[int, str] = {}
+        for symbol in sorted(self._seen_symbols()):
+            code, _ = self._encode_letter(symbol + 1)
+            codes[symbol] = code
+        return codes
+
+    def _seen_symbols(self) -> set[int]:
+        """Symbols that already have a positive weight leaf."""
+        return {
+            letter - 1
+            for letter in range(1, self.n + 1)
+            if self.rep[letter] > self.m
+        }
+
+    def tree_height(self) -> int:
+        """Height of the tree, in levels below the root."""
+        depth: dict[int, int] = {}
+
+        def visit(node: int, level: int) -> None:
+            depth[node] = level
+            if node <= self.n:
+                return
+            for parity in (0, 1):
+                child = self._find_child(node, parity)
+                visit(child, level + 1)
+
+        root = self.n if self.m == self.n else self.z
+        visit(root, 0)
+        return max(depth.values())
+
+    def external_path_length(self) -> int:
+        """Sum of the depths of all leaves, the O-node included.
+
+        This is the ``SUM l(i)`` of the literature: the O-node is a leaf of
+        the tree and therefore contributes to the sum.
+        """
+        total = 0
+
+        def visit(node: int, level: int) -> None:
+            nonlocal total
+            if node <= self.n:
+                total += level
+                return
+            for parity in (0, 1):
+                visit(self._find_child(node, parity), level + 1)
+
+        root = self.n if self.m == self.n else self.z
+        visit(root, 0)
+        return total
+
+    def _code_of_node(self, node: int) -> str:
+        """Path from the root to ``node``; left child is 0, right child is 1."""
+        root = self.n if self.m == self.n else self.z
+        stack: list[int] = []
+        current = node
+        while current != root:
+            block = self.block[current]
+            stack.append((self.first[block] - current + self.parity[block]) % 2)
+            current = self.parent[block] - (
+                self.first[block] - current + 1 - self.parity[block]
+            ) // 2
+        return "".join("1" if bit else "0" for bit in reversed(stack))
+
+    def export_tree(self) -> TreeNode:
+        """Materialise the floating tree in the common export format."""
+        counter = [0]
+        codes = self.leaf_codes()
+
+        def walk(node: int) -> TreeNode:
+            counter[0] += 1
+            identifier = f"n{counter[0]}"
+            if node <= self.n:
+                if node == self.m:
+                    label = "O-node"
+                    detail = "símbolos ainda não vistos"
+                    code = self._code_of_node(node)
+                else:
+                    symbol = self.alpha[node] - 1
+                    label = _display_byte(symbol)
+                    detail = ""
+                    code = codes.get(symbol, "")
+                return TreeNode(identifier, self._node_weight(node), label, True,
+                                code, detail)
+
+            left = walk(self._find_child(node, 0))
+            right = walk(self._find_child(node, 1))
+            weight = left.weight + right.weight
+            return TreeNode(identifier, weight, f"Σ {weight}", False,
+                            detail=_summarize([left, right]),
+                            children=[left, right])
+
+        root = self.n if self.m == self.n else self.z
+        return walk(root)
+
+    def _node_weight(self, node: int) -> int:
+        """Weight of a node, read from the block that contains it."""
+        return self.weight[self.block[node]]
+
+
+
+================================================
+FILE: AGENTS.md
+================================================
+# Repository Guidelines
+
+**huffman-coding-website**
+
+Two Huffman tools in one repository:
+
+1. `huffman_hf_tokenizer.py` — static Huffman over the tokens of a Hugging Face
+   tokenizer. The hierarchy is token-centric: the root is the full phrase,
+   internal nodes are readable combinations of descendant tokens, and leaves
+   are individual tokens with their frequency and binary code.
+2. `adaptive_dataset.py` + `adaptive_huffman.py` — adaptive Huffman (FGK and
+   Vitter) over the `epfml/FineWeb2-HQ` dataset, consumed by streaming. The
+   tree is delivered as DOT plus JSON/TSV summaries; **no PNG is produced**.
+
+## Project Overview
+
+```
+frase ──▶ tokenizer.encode ──▶ decode per id ──▶ tokens
+       ──▶ build_huffman_tree ──▶ tree ──▶ render_tree ──▶ PNG
+
+texto (streaming) ──▶ UTF-8 bytes ──▶ FGK/Vitter encode
+                    ──▶ árvore final ──▶ DOT + JSON + TSV
+```
+
+## Architecture & Data Flow
+
+### Static path (`huffman_hf_tokenizer.py`)
+
+- **Entry point**: `huffman_hf_tokenizer.py` (single-file tool).
+- **Tokenization**: `tokenizer.encode(text, add_special_tokens=False)` followed
+  by `tokenizer.decode([id])` for each id. `convert_ids_to_tokens()` is never
+  used — SentencePiece tokenizers return double-encoded bytes there
+  (`ĠprincÃŃpio` instead of ` princípio`).
+- **Tree construction**: `build_huffman_tree(tokens)` counts frequencies, then
+  repeatedly pops the two lowest-frequency nodes from a `heapq` heap and merges
+  them until one node (the root) remains.
+- **Code extraction**: `collect_codes(node, prefix, codes)` walks the tree and
+  assigns each leaf its binary code.
+- **Labels**: `collect_subtree_text(node)` concatenates the tokens below a node
+  so internal nodes show readable text instead of a numeric weight.
+- **Rendering**: `render_tree(node, output_path, view, show_codes)` builds a
+  `graphviz.Digraph` — leaves are green boxes, internal nodes orange boxes,
+  edges carry no bit labels — and renders it to PNG.
+
+### Adaptive path (`adaptive_huffman.py`, `adaptive_dataset.py`)
+
+- **`adaptive_huffman.py`** holds the algorithms, independent of the dataset:
+  - `FGKCodec` — Faller–Gallager–Knuth. A doubly linked list of nodes ordered
+    by weight; the sibling property is maintained by swapping the incremented
+    node with the highest-numbered node of the same weight class.
+  - `VitterCodec` — Vitter's Algorithm 673 (ACM TOMS 15(2), 1989). A *floating
+    tree* with explicit numbering, stored in blocks; `SlideAndIncrement`
+    moves a node one level up in constant time while preserving invariant (*)
+    (for every weight, leaves precede internal nodes).
+  - `TreeNode` + `tree_to_dot()` — the common export format shared by both.
+  - `CodecStats` — the metrics reported by the CLI.
+- **`adaptive_dataset.py`** is the CLI: it streams the dataset, encodes the
+  bytes, writes the artifacts and prints the report.
+- **Symbols are bytes**, not characters: the alphabet is at most 256 symbols,
+  which fits the O-node.
+- **Escapes**: a symbol not yet seen is coded as the O-node code followed by
+  the symbol itself — 8 fixed bits in FGK, the minimal prefix code of
+  Algorithm 673 (`E`/`E+1` bits) in Vitter.
+- **Metrics**: `tree_height` is `max l(i)` and `external_path_length` is
+  `sum l(i)`, **including the O-node leaf** — this is the definition used by
+  Hirschberg's *Data Compression* §4 and by Vitter's JACM'87 paper.
+
+## Key Files
+
+| File | Role |
+|---|---|
+| `huffman_hf_tokenizer.py` | Static tool: node type, tree builder, code collector, renderer, CLI. |
+| `adaptive_huffman.py` | FGK and Vitter codecs, tree export, DOT rendering. |
+| `adaptive_dataset.py` | Streaming CLI over FineWeb2-HQ: artifacts and report. |
+| `test_adaptive_huffman.py` | Oracles from the published papers, round-trip, prefix-free check. |
+| `test_adaptive_dataset.py` | CLI behaviour with the dataset stubbed out. |
+| `README.md` | Installation, usage, options, output format. |
+| `.gitignore` | Python ignores plus generated `*.png`, `*.gv`, `*.dot`. |
+| `LICENSE` | MIT. |
+
+## Development Commands
+
+| Command | Description |
+|---|---|
+| `python3 huffman_hf_tokenizer.py "texto"` | Generate a PNG in the current directory. |
+| `python3 adaptive_dataset.py -c por_Latn --max-docs 20 -o /tmp/arvore` | Adaptive run; writes DOT/JSON/TSV. |
+| `dot -Tcanon /tmp/arvore.vitter.dot > /dev/null` | Validate the DOT without rendering a PNG. |
+| `python3 -m pytest -q` | Run the test suite. |
+| `python3 -m py_compile adaptive_huffman.py adaptive_dataset.py` | Syntax check. |
+
+## Code Conventions & Common Patterns
+
+- **Python 3.10+**; type hints on function signatures; `list[str]` builtin
+  generics, not `typing.List`.
+- **No package layout.** The static tool stays dependency-light (`graphviz`,
+  `transformers`); the adaptive tool additionally needs `datasets`.
+- **Naming**: `snake_case` for functions and variables, `CamelCase` for classes
+  (`HuffmanNode`, `TreeNode`, `FGKCodec`), `UPPER_SNAKE` for module constants
+  (`SCRIPT_DIR`, `PROG`, `DATASET`, `CONFIGS`).
+- **Private helpers** are prefixed with `_` (`_display`, `_escape_dot`,
+  `_slide_and_increment`).
+- **Determinism**: the static heap orders by frequency then insertion order; the
+  adaptive codecs are deterministic given the same input.
+- **Graphviz labels** are HTML-like strings; every interpolated value must be
+  escaped (`_display` / `_escape_dot` handle `&`, `<`, `>`).
+- **Avoid dataclass equality on tree nodes**: a node holding a `parent` pointer
+  makes the generated `__eq__` recurse infinitely. `_FGKNode` uses `__slots__`
+  and identity comparison instead.
+
+## CLI Conventions
+
+- **stdout** carries only the absolute paths of the generated artifacts (the
+  PNG for the static tool; DOT/JSON/TSV for the adaptive tool).
+- **stderr** carries the analytical report.
+- **Exit codes**: `0` success, `1` runtime error, `2` invalid usage.
+- Short options: `-m` (model), `-o` (output), `-v` (view), `-h` (help) for the
+  static tool; `-c` (config), `-a` (algorithm), `-o` (output), `-h` (help) for
+  the adaptive tool.
+
+## Testing & QA
+- **The adaptive path has an automated suite** (`python3 -m pytest -q`). It
+  pins the bit counts published in Hirschberg's *Data Compression* §4
+  (FGK 129/47, Vitter 124/47), the tree height and EPL after `aa bbb c`
+  (FGK 4/14, Vitter 3/12), the code of the second `c` (`1101` vs `001`), the
+  round-trip and the prefix-free property of the codewords.
+- **The static path has no automated suite**; verification is by running the
+  CLI and checking the emitted PNG and the compression numbers.
+- **Manual QA checklist**:
+  - `python3 huffman_hf_tokenizer.py --help` renders usage without loading the
+    tokenizer.
+  - Empty input exits with code `2`.
+  - A phrase with repeated tokens shows shorter codes for the frequent ones and
+    a non-zero economy percentage.
+  - Accented text renders with correct characters (no `Ã`/`Ġ` in the labels).
+  - The PNG exists at the path printed on stdout.
+  - `python3 adaptive_dataset.py --help` lists the 20 dataset configs.
+  - The adaptive run prints six absolute paths on stdout (DOT/JSON/TSV per
+    algorithm) and the report on stderr.
+  - `dot -Tcanon` accepts the generated DOT.
+
+
+
+================================================
+FILE: huffman_hf_tokenizer.py
+================================================
+#!/usr/bin/env python3
+"""
+huffman_hf_tokenizer - Arvore de Huffman sobre tokens de um tokenizer do Hugging Face.
+
+Hierarquia: raiz = frase completa; nos intermediarios = combinacoes de tokens;
+folhas = tokens individuais. Sem rotulos de bit nas arestas.
+
+Uso:
+  huffman_hf_tokenizer.py [TEXTO | -] [-m MODELO] [-o SAIDA] [-v]
+
+  TEXTO        Texto a codificar. Use "-" ou omita para ler da entrada padrao.
+  -m, --model  Tokenizer no Hugging Face (padrao: Qwen/Qwen2.5-7B).
+  -o, --output Arquivo PNG de saida. Padrao: nome derivado do texto.
+  -v, --view   Abre o PNG ao final.
+      --no-codes  Oculta o codigo binario nas folhas do diagrama.
+  -h, --help   Mostra esta ajuda.
+
+Convencoes:
+  - O PNG e gravado no diretorio de trabalho atual; o caminho absoluto e
+    impresso em stdout. Relatorios e diagnosticos vao para stderr.
+  - Codigo de saida: 0 sucesso, 1 erro de execucao, 2 uso invalido.
+"""
+import os
+import re
+import sys
+import unicodedata
+import heapq
+from collections import defaultdict
+from pathlib import Path
+
+# Silencia avisos do transformers (ex.: "PyTorch was not found").
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+
+try:
+    from graphviz import Digraph
+except ModuleNotFoundError:
+    sys.stderr.write("erro: modulo 'graphviz' ausente. Instale com: pip install graphviz\n")
+    sys.stderr.write("      e o pacote do sistema: sudo apt install graphviz\n")
+    sys.exit(1)
+
+try:
+    import transformers
+    from transformers import AutoTokenizer
+except ModuleNotFoundError:
+    sys.stderr.write("erro: modulo 'transformers' ausente. Instale com: pip install transformers\n")
+    sys.exit(1)
+
+
+PROG = "huffman_hf_tokenizer.py"
+
+
+def die(message: str, code: int = 1):
+    sys.stderr.write(f"{PROG}: {message}\n")
+    sys.exit(code)
+
+
+class HuffmanNode:
+    """No da arvore de Huffman. `symbol` so existe nas folhas."""
+
+    def __init__(self, freq: int, symbol=None, left=None, right=None):
+        self.freq = freq
+        self.symbol = symbol
+        self.left = left
+        self.right = right
+
+    def is_leaf(self):
+        return self.left is None and self.right is None
+
+    def __lt__(self, other):
+        # Desempate estavel: frequencia, depois ordem de insercao.
+        if self.freq != other.freq:
+            return self.freq < other.freq
+        return getattr(self, "order", 0) < getattr(other, "order", 0)
+
+
+def build_huffman_tree(tokens: list[str]) -> HuffmanNode:
+    """Conta frequencias dos tokens e funde os dois menos frequentes ate sobrar a raiz."""
+    freqs = defaultdict(int)
+    for tok in tokens:
+        freqs[tok] += 1
+
+    heap = []
+    for order, (tok, freq) in enumerate(freqs.items()):
+        node = HuffmanNode(freq, symbol=tok)
+        node.order = order
+        heap.append(node)
+    heapq.heapify(heap)
+
+    counter = len(heap)
+    while len(heap) > 1:
+        left = heapq.heappop(heap)
+        right = heapq.heappop(heap)
+        parent = HuffmanNode(left.freq + right.freq, left=left, right=right)
+        parent.order = counter
+        counter += 1
+        heapq.heappush(heap, parent)
+
+    return heap[0] if heap else None
+
+
+def collect_codes(node, prefix="", codes=None):
+    """Codigo Huffman (binario) de cada token."""
+    if codes is None:
+        codes = {}
+    if node.is_leaf():
+        codes[node.symbol] = prefix or "0"
+    else:
+        if node.left:
+            collect_codes(node.left, prefix + "0", codes)
+        if node.right:
+            collect_codes(node.right, prefix + "1", codes)
+    return codes
+
+
+def collect_subtree_text(node) -> str:
+    """Texto legivel com a concatenacao dos tokens abaixo do no."""
+    if node.is_leaf():
+        return node.symbol
+    parts = []
+    if node.left:
+        parts.append(collect_subtree_text(node.left))
+    if node.right:
+        parts.append(collect_subtree_text(node.right))
+    return "".join(parts)
+
+
+def _display(text: str) -> str:
+    """Normaliza para exibicao: espacos viram '·' e HTML e escapado."""
+    shown = text.replace(" ", "·")
+    return shown.replace("&", "&").replace("<", "<").replace(">", ">")
+
+
+def _truncate(text: str, limit: int = 40) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def slugify(text: str, limit: int = 40) -> str:
+    """Nome de arquivo ASCII derivado do texto."""
+    norm = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", norm).strip("-")
+    return slug[:limit].rstrip("-") or "huffman"
+
+
+def render_tree(node, output_path: str, view: bool = False, show_codes: bool = True) -> Path:
+    """Desenha a arvore e grava o PNG. Retorna o caminho absoluto gerado."""
+    codes = collect_codes(node)
+
+    dot = Digraph(comment="Arvore de Huffman por tokens", format="png")
+    dot.attr(rankdir="TB", nodesep="0.35", ranksep="0.7")
+    dot.attr("node", fontname="DejaVu Sans Mono", fontsize="10")
+    dot.attr("edge", fontname="DejaVu Sans Mono", fontsize="9", color="#78909c")
+
+    node_ids = {}
+
+    def add(n):
+        if n is None:
+            return
+        uid = id(n)
+        node_ids[n] = uid
+
+        if n.is_leaf():
+            text = _display(n.symbol)
+            if show_codes:
+                label = f"<<b>{_truncate(text, 24)}</b><br/>codigo: {codes.get(n.symbol, '')}<br/>(freq: {n.freq})>"
+            else:
+                label = f"<<b>{_truncate(text, 24)}</b><br/>(freq: {n.freq})>"
+            dot.node(str(uid), label, shape="box", style="filled,rounded",
+                     fillcolor="#e8f5e9", color="#2e7d32", fontcolor="#1b5e20")
+        else:
+            combined = _display(collect_subtree_text(n))
+            label = f"<<b>{_truncate(combined)}</b><br/>(Σ freq: {n.freq})>"
+            dot.node(str(uid), label, shape="box", style="filled,rounded",
+                     fillcolor="#fff3e0", color="#ef6c00", fontcolor="#e65100")
+
+        if n.left:
+            add(n.left)
+            dot.edge(str(node_ids[n]), str(node_ids[n.left]))
+        if n.right:
+            add(n.right)
+            dot.edge(str(node_ids[n]), str(node_ids[n.right]))
+
+    add(node)
+
+    with dot.subgraph(name="cluster_legend") as c:
+        c.attr(label="Legenda", style="dashed", color="#999", fontname="DejaVu Sans")
+        c.node("l_leaf", "<<b>Folha</b><br/>token individual<br/>(freq: N)>",
+               shape="box", style="filled,rounded", fillcolor="#e8f5e9",
+               color="#2e7d32", fontcolor="#1b5e20")
+        c.node("l_int", "<<b>No interno</b><br/>combinacao de tokens<br/>(Σ freq: N)>",
+               shape="box", style="filled,rounded", fillcolor="#fff3e0",
+               color="#ef6c00", fontcolor="#e65100")
+        c.edge("l_leaf", "l_int", style="invis")
+
+    out = Path(output_path)
+    if out.suffix.lower() == ".png":
+        out = out.with_suffix("")
+    out = out.expanduser().resolve()
+    try:
+        dot.render(filename=str(out), cleanup=True)
+    except Exception as exc:
+        die(f"falha ao renderizar o Graphviz: {exc}")
+
+    png = out.with_suffix(".png")
+    if view:
+        try:
+            dot.view()
+        except Exception:
+            sys.stderr.write(f"{PROG}: aviso: nao foi possivel abrir o visualizador\n")
+    return png
+
+
+def read_input(text_args: list[str]) -> str:
+    """Texto de entrada: argumentos, '-' ou stdin."""
+    if text_args and text_args[0] != "-":
+        return " ".join(text_args)
+    if text_args and text_args[0] == "-" and len(text_args) > 1:
+        return " ".join(text_args[1:])
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def report(text: str, tokens: list[str], codes: dict, model: str):
+    """Relatorio analitico em stderr."""
+    out = sys.stderr
+    out.write(f"texto: {text}\n")
+    out.write(f"tokens ({len(tokens)}): {tokens}\n\n")
+
+    freqs = defaultdict(int)
+    for tok in tokens:
+        freqs[tok] += 1
+    out.write("frequencias dos tokens:\n")
+    for tok, freq in sorted(freqs.items(), key=lambda x: (-x[1], x[0])):
+        out.write(f"  {tok!r:16} -> {freq}\n")
+
+    out.write("\ncodigos Huffman por token:\n")
+    for tok in sorted(codes, key=lambda t: (len(codes[t]), t)):
+        out.write(f"  {tok!r:16} -> {codes[tok]}\n")
+
+    encoded_bits = sum(len(codes[tok]) for tok in tokens)
+    fixed_bits = len(text) * 8
+    distinct = len(codes)
+    out.write("\ncompressao:\n")
+    out.write(f"  tokens distintos:           {distinct}\n")
+    out.write(f"  total de tokens:            {len(tokens)}\n")
+    out.write(f"  comprimento do texto:       {len(text)} caracteres\n")
+    out.write(f"  huffman:                    {encoded_bits} bits ({encoded_bits / 8:.2f} bytes)\n")
+    out.write(f"  fixo (8 bits/char):         {fixed_bits} bits ({fixed_bits / 8:.2f} bytes)\n")
+    out.write(f"  economia:                   {fixed_bits - encoded_bits} bits "
+              f"({100 * (1 - encoded_bits / fixed_bits):.1f}%)\n")
+    out.write(f"  bits medios por token:      {encoded_bits / len(tokens):.2f}\n")
+    out.write(f"  comprimento medio do codigo: {sum(len(c) for c in codes.values()) / distinct:.2f} bits\n")
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Arvore de Huffman sobre tokens de um tokenizer do Hugging Face.",
+        epilog="Exemplo: printf 'texto aqui' | " + PROG + " -o saida",
+    )
+    parser.add_argument("text", nargs="*", help="texto a codificar ('-' ou omitido: stdin)")
+    parser.add_argument("-m", "--model", default="Qwen/Qwen2.5-7B",
+                        help="tokenizer no Hugging Face (padrao: %(default)s)")
+    parser.add_argument("-o", "--output", default=None,
+                        help="arquivo PNG de saida (padrao: nome derivado do texto)")
+    parser.add_argument("-v", "--view", action="store_true", help="abre o PNG ao final")
+    parser.add_argument("--no-codes", action="store_true",
+                        help="oculta o codigo binario nas folhas")
+    args = parser.parse_args(argv)
+
+    text = read_input(args.text).strip()
+    if not text:
+        die("entrada vazia", 2)
+
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(args.model)
+    except Exception as exc:
+        die(f"falha ao carregar o tokenizer '{args.model}': {exc}")
+
+    # Usa IDs + decode por token: convert_ids_to_tokens devolve bytes corrompidos
+    # em tokenizers SentencePiece (ex.: 'ĠprincÃŃpio' em vez de ' princípio').
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    tokens = [tokenizer.decode([i]) for i in ids]
+
+    tree = build_huffman_tree(tokens)
+    codes = collect_codes(tree)
+
+    report(text, tokens, codes, args.model)
+
+    output = args.output or slugify(text)
+    png = render_tree(tree, output, view=args.view, show_codes=not args.no_codes)
+    sys.stdout.write(f"{png}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+================================================
+FILE: test_adaptive_dataset.py
+================================================
+"""Tests for the adaptive_dataset CLI, with the dataset stubbed out."""
+import json
+
+import pytest
+
+import adaptive_dataset
+
+SAMPLE_TEXTS = [
+    "Primeiro documento com texto em portugues.",
+    "Segundo documento, um pouco mais longo, com repeticoes.",
+    "Primeiro documento com texto em portugues.",
+]
+
+
+@pytest.fixture
+def stub_dataset(monkeypatch):
+    monkeypatch.setattr(
+        adaptive_dataset,
+        "load_texts",
+        lambda config, max_docs, max_chars: (SAMPLE_TEXTS[:max_docs], 123),
+    )
+
+
+def run_cli(argv, capsys):
+    code = adaptive_dataset.main(argv)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_cli_writes_artifacts(stub_dataset, tmp_path, capsys):
+    prefix = tmp_path / "arvore"
+    code, out, err = run_cli(["-o", str(prefix)], capsys)
+
+    assert code == 0
+    for algorithm in ("fgk", "vitter"):
+        dot = tmp_path / f"arvore.{algorithm}.dot"
+        json_path = tmp_path / f"arvore.{algorithm}.json"
+        tsv = tmp_path / f"arvore.{algorithm}.tsv"
+        assert dot.exists()
+        assert json_path.exists()
+        assert tsv.exists()
+        assert str(dot.resolve()) in out
+
+    payload = json.loads((tmp_path / "arvore.vitter.json").read_text())
+    assert payload["algorithm"] == "vitter"
+    assert payload["bytes"] == len("".join(SAMPLE_TEXTS).encode("utf-8"))
+    assert payload["leaves"]
+
+    assert "fgk" in err and "vitter" in err and "static" in err
+
+
+def test_cli_single_algorithm(stub_dataset, tmp_path, capsys):
+    prefix = tmp_path / "so_vitter"
+    code, out, err = run_cli(["-a", "vitter", "-o", str(prefix)], capsys)
+
+    assert code == 0
+    assert (tmp_path / "so_vitter.vitter.dot").exists()
+    assert not (tmp_path / "so_vitter.fgk.dot").exists()
+
+
+def test_cli_rejects_unknown_config(tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        adaptive_dataset.main(["-c", "xx_YY", "-o", str(tmp_path / "x")])
+    assert excinfo.value.code == 2
+
+
+def test_cli_rejects_negative_limits(tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        adaptive_dataset.main(["--max-docs", "-1", "-o", str(tmp_path / "x")])
+    assert excinfo.value.code == 2
+
+
+def test_static_huffman_is_prefix_free():
+    data = b"aaaaabbbccd"
+    total, codes = adaptive_dataset.static_huffman_bits(data)
+    assert total == sum(len(codes[byte]) for byte in data)
+    ordered = sorted(codes.values())
+    for index, shorter in enumerate(ordered):
+        for longer in ordered[index + 1:]:
+            assert not longer.startswith(shorter)
+
+
+
+================================================
+FILE: test_adaptive_huffman.py
+================================================
+"""Tests for the adaptive Huffman codecs.
+
+The bit counts come from the published figures of Hirschberg's "Data
+Compression" survey (section 4), which reproduces the FGK and Vitter trees of
+the original papers.
+"""
+import random
+
+import pytest
+
+from adaptive_huffman import FGKCodec, VitterCodec, tree_to_dot
+
+# "aa bbb cccc ddddd eeeeee fffffffgggggggg"
+EXAMPLE = "aa bbb cccc ddddd eeeeee fffffffgggggggg"
+
+# "e eae de eabe eae dcf"
+ENSEMBLE2 = "e eae de eabe eae dcf"
+
+CODECS = [FGKCodec, VitterCodec]
+
+
+@pytest.mark.parametrize("codec_cls", CODECS)
+def test_round_trip(codec_cls):
+    for text in (EXAMPLE, ENSEMBLE2):
+        bits, stats = codec_cls().encode(text.encode())
+        assert codec_cls().decode(bits) == text.encode()
+        assert stats.symbols == len(text)
+
+
+@pytest.mark.parametrize("codec_cls", CODECS)
+def test_round_trip_edge_cases(codec_cls):
+    cases = [
+        b"",
+        b"a",
+        b"ab",
+        b"aaaa",
+        bytes(range(256)),
+        bytes(random.Random(7).randrange(256) for _ in range(3000)),
+        bytes(random.Random(11).choice(b"abc \n") for _ in range(3000)),
+    ]
+    for case in cases:
+        bits, _ = codec_cls().encode(case)
+        assert codec_cls().decode(bits) == case
+
+
+def test_fgk_matches_published_bit_counts():
+    """Hirschberg, Data Compression, section 4: FGK spends 129 and 47 bits."""
+    _, stats = FGKCodec().encode(EXAMPLE.encode())
+    assert stats.tree_bits == 129
+
+    _, stats = FGKCodec().encode(ENSEMBLE2.encode())
+    assert stats.tree_bits == 47
+
+
+def test_vitter_matches_published_bit_counts():
+    """Hirschberg, Data Compression, section 4: Vitter spends 124 and 47 bits."""
+    _, stats = VitterCodec().encode(EXAMPLE.encode())
+    assert stats.tree_bits == 124
+
+    _, stats = VitterCodec().encode(ENSEMBLE2.encode())
+    assert stats.tree_bits == 47
+
+
+def test_fgk_code_of_second_c():
+    """Figure 4.1: FGK transmits 1101 for the second 'c' of EXAMPLE."""
+    codec = FGKCodec()
+    seen = 0
+    code = None
+    for char in EXAMPLE:
+        leaf = codec._leaves.get(ord(char))
+        current = codec._code_for(leaf) if leaf else codec._code_for(codec._nyt)
+        if char == "c":
+            seen += 1
+            if seen == 2:
+                code = current
+        codec._insert(ord(char))
+    assert code == "1101"
+
+
+def test_vitter_code_of_second_c():
+    """Figure 4.5: Vitter transmits 001 for the second 'c' of EXAMPLE."""
+    codec = VitterCodec()
+    seen = 0
+    code = None
+    for char in EXAMPLE:
+        current, _ = codec._encode_letter(ord(char) + 1)
+        if char == "c":
+            seen += 1
+            if seen == 2:
+                code = current
+        codec._update(ord(char) + 1)
+    assert code == "001"
+
+
+def test_tree_metrics_after_prefix():
+    """Hirschberg, section 4: Vitter has height 3/EPL 12, FGK height 4/EPL 14."""
+    prefix = "aa bbb c"
+
+    fgk = FGKCodec()
+    for char in prefix:
+        fgk._insert(ord(char))
+    assert fgk.tree_height() == 4
+    assert fgk.external_path_length() == 14
+
+    vitter = VitterCodec()
+    for char in prefix:
+        vitter._update(ord(char) + 1)
+    assert vitter.tree_height() == 3
+    assert vitter.external_path_length() == 12
+
+
+@pytest.mark.parametrize("codec_cls", CODECS)
+def test_codes_are_prefix_free(codec_cls):
+    codec = codec_cls()
+    codec.encode(EXAMPLE.encode())
+    codes = sorted(codec.leaf_codes().values())
+    for index, shorter in enumerate(codes):
+        for longer in codes[index + 1:]:
+            assert not longer.startswith(shorter)
+
+
+@pytest.mark.parametrize("codec_cls", CODECS)
+def test_tree_weights_match_input(codec_cls):
+    codec = codec_cls()
+    _, stats = codec.encode(EXAMPLE.encode())
+    tree = codec.export_tree()
+
+    total = 0
+    nodes = [tree]
+    while nodes:
+        node = nodes.pop()
+        if node.is_leaf:
+            total += node.weight
+        else:
+            nodes.extend(node.children)
+    assert total == stats.symbols
+
+
+@pytest.mark.parametrize("codec_cls", CODECS)
+def test_dot_export_is_well_formed(codec_cls):
+    codec = codec_cls()
+    codec.encode(EXAMPLE.encode())
+    dot = tree_to_dot(codec.export_tree(), "test")
+    assert dot.startswith("digraph test {")
+    assert dot.rstrip().endswith("}")
+    assert dot.count("{") == dot.count("}")
+
+

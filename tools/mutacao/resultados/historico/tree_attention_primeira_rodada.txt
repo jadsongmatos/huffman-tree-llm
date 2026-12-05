@@ -1,0 +1,62 @@
+# primeira rodada de tree_attention (2026-12-05), antes dos testes que matam os sobreviventes; mesmo formato de saida, gerada pelo executor que deu origem a tools/mutacao/executar.py
+
+morto      chave 0 nao vai para a frente
+morto      hi exclui a propria posicao
+morto      hi sem -1
+morto      lo do grupo seguinte
+morto      preenchimento sem intervalo vazio
+morto      preenchimento fora do intervalo
+morto      inversa das chaves trocada
+morto      mascara flex sem chave 0
+morto      mascara flex hi estrito
+morto      mascara flex lo estrito
+morto      blocos: intervalo vazio conta
+morto      blocos: sem o bloco da chave 0
+morto      blocos: chave 0 exigida no intervalo
+morto      blocos: cheio com any
+morto      blocos: parciais incluem cheios
+morto      blocos: sem cheios
+morto      indices: nao marcados primeiro
+morto      contagem errada
+morto      sorted_mask sem chave 0
+SOBREVIVEU kernel_mask ignora parciais
+morto      stats conta preenchimento
+morto      stats causal sem -1
+morto      stats celulas
+morto      to_sorted chaves com ordem das consultas
+morto      from_sorted sem inversa
+morto      emulate sem GQA
+morto      flex sem enable_gqa
+morto      flex compila na CPU
+morto      fa4: bloco 256 so em 100
+morto      fa4: bloco sempre 128
+morto      fa4: aceita fp32
+morto      fa4: nao confere blocos
+morto      fa4: sem leading dim
+morto      fa4: causal
+morto      fa4: sem escala
+morto      fa4: fwd e bwd trocados
+morto      fa4: sem blocos cheios
+morto      fa4: chaves com ordem das consultas
+morto      fa4: versao errada
+morto      fa4: repo errado
+morto      fa4: carrega toda vez
+morto      nos negativos aceitos
+morto      bloco de 1 aceito
+SOBREVIVEU cli: fracao media errada
+morto      cli: ids sem conferir vocabulario
+morto      cli: seq-len 1 aceito
+morto      cli: camada errada
+morto      attend ignora layout
+morto      plano sem restricao usa nos
+morto      plano sem cache
+morto      set_attention dense vira emulate
+morto      treino: fa4 aceita fp32
+morto      treino: flex na CPU
+SOBREVIVEU treino: backend nao aplicado
+morto      treino: cabecalho sem attention
+
+52 mortos, 3 sobreviventes, 0 invalidos
+  - kernel_mask ignora parciais
+  - cli: fracao media errada
+  - treino: backend nao aplicado

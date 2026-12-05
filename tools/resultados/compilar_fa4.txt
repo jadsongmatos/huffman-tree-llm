@@ -1,0 +1,19 @@
+# tools/compilar_fa4.py, kernels-community commit 4003e9f, nvidia-cutlass-dsl 4.9.0, apache-tvm-ffi 0.1.16, torch 2.15.0, sem GPU
+
+$ python tools/compilar_fa4.py --fonte kernels-community/flash-attn4/torch-ext --arch 90
+arch 90: blocos (128, 128), Tp 640, 24 parciais, 0 cheios
+forward compilado em 6.2 s: out (2, 640, 16, 128), lse (2, 16, 640)
+backward compilado em 4.7 s: (2, 640, 16, 128), (2, 640, 4, 128), (2, 640, 4, 128)
+
+$ python tools/compilar_fa4.py --fonte kernels-community/flash-attn4/torch-ext --arch 80
+arch 80: blocos (128, 64), Tp 640, 37 parciais, 0 cheios
+forward compilado em 4.1 s: out (2, 640, 16, 128), lse (2, 16, 640)
+backward: o flash-attn4 so tem backward de SM90 em diante
+
+$ python tools/compilar_fa4.py --fonte kernels-community/flash-attn4/torch-ext --arch 100
+arch 100: blocos (256, 128), Tp 768, 18 parciais, 0 cheios
+cuda.pathfinder._dynamic_libs.load_dl_common.DynamicLibNotFoundError: "cuda" is an NVIDIA driver library and can only be found via system search. Ensure the NVIDIA display driver is installed.
+
+$ python tools/compilar_fa4.py --fonte kernels-community/flash-attn4/torch-ext --arch 90 --quebrada
+arch 90: blocos (128, 128), Tp 640, 24 parciais, 0 cheios (mascara quebrada de proposito)
+IndexError: list index out of range
