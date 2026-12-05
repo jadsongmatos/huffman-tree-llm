@@ -22,7 +22,12 @@ Uso:
   train_smol_tree_full.py [-m MODELO] [-c CONFIG] [--text-file ARQ] [--tree ARVORE.json]
                           [--out-dir DIR] [--steps N] [--batch N] [--accum N] [--seq-len N] [--lr X]
                           [--from-scratch] [--no-restrict] [--emit even|end]
-                          [--grad-checkpoint] [--dtype fp32|bf16]
+                          [--grad-checkpoint] [--dtype fp32|bf16] [--attention dense|flex|fa4]
+
+--attention escolhe quem calcula a atencao restrita (tree_attention.py): "dense" e a mascara
+(B, T, T), a referencia; "flex" e a FlexAttention do PyTorch com blocos esparsos (CUDA, SM80+);
+"fa4" e o FlashAttention-4 do Kernel Hub (kernels-community/flash-attn4, `pip install kernels
+nvidia-cutlass-dsl "apache-tvm-ffi>=0.1.11"`), que treina em SM90/SM100 e pede --dtype bf16.
 
 Saida: uma linha JSON por registro em stdout (cabecalho, avaliacao inicial e uma por
 `--eval-every`); em --out-dir: model.pt (state_dict inteiro), tree.json e codes.json.
@@ -73,6 +78,8 @@ def main(argv=None):
     parser.add_argument("--no-restrict", action="store_true", help="ablacao: atencao sem restricao pelo caminho")
     parser.add_argument("--from-scratch", action="store_true", help="pesos aleatorios (a base so fornece config, tokenizer e a referencia)")
     parser.add_argument("--grad-checkpoint", action="store_true", help="recomputa as camadas no backward (menos memoria)")
+    parser.add_argument("--attention", choices=("dense", "flex", "fa4"), default="dense",
+                        help="dense: mascara (B,T,T); flex: FlexAttention com blocos esparsos; fa4: FlashAttention-4 do Kernel Hub")
     parser.add_argument("--save-every", type=int, default=0, help="grava checkpoint.pt a cada N passos (0 = so ao final)")
     parser.add_argument("--resume", action="store_true", help="retoma de --out-dir/checkpoint.pt (modelo, otimizador, dados)")
     parser.add_argument("--stop-at", type=int, default=0, help="para (gravando o checkpoint) ao chegar a este passo; --steps continua a ser o total")
@@ -81,10 +88,14 @@ def main(argv=None):
 
     if args.steps < 0 or args.seq_len < 2 or args.batch < 1 or args.accum < 1 or args.val_docs < 1:
         ft.die("--steps, --seq-len, --batch, --accum e --val-docs invalidos", 2)
+    if args.attention == "fa4" and args.dtype != "bf16":
+        ft.die("--attention fa4 pede --dtype bf16 (o kernel so aceita float16/bfloat16)", 2)
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = "cuda" if args.device == "auto" and torch.cuda.is_available() else ("cpu" if args.device == "auto" else args.device)
+    if args.attention != "dense" and not str(device).startswith("cuda"):
+        ft.die(f"--attention {args.attention} precisa de CUDA (na CPU a FlexAttention nao tem backward)", 2)
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
     torch.manual_seed(args.seed)
 
@@ -124,6 +135,7 @@ def main(argv=None):
         model.init_head(counts)
     del base
     model.grad_checkpoint = args.grad_checkpoint
+    model.set_attention(args.attention)
     model.to(device)
 
     total = sum(counts)
@@ -135,7 +147,7 @@ def main(argv=None):
                       "mean_code_len_bits": round(mean_len, 3),
                       "emit_layers": model.schedule.emit, "emit": args.emit, "restrict": not args.no_restrict,
                       "params": params, "trainable_params": sum(p.numel() for p in model.trainable_parameters()),
-                      "dtype": args.dtype,
+                      "dtype": args.dtype, "attention": args.attention,
                       "train_tokens": train.numel(), "val_tokens": val.numel(),
                       "baseline_nll": round(baseline, 4), "baseline_ppl": round(math.exp(baseline), 3)}), flush=True)
 

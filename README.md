@@ -19,7 +19,8 @@ Figura gerada com `python attention_matrix.py -o figuras/matriz_atencao_completa
 | `count_shards.py` | Mesma árvore a partir de shards já tokenizados (arrays crus de IDs, formato OLMo-core), locais ou por http(s) em streaming, em paralelo e retomável (`--state`). Não carrega o tokenizador nem o torch para contar. |
 | `tree_lm.py` | Referência não otimizada em PyTorch: cada camada é um nível da árvore. Fixa a semântica e permite testar as invariantes. |
 | `smol_tree.py` | O desenho sobre o SmolLM3: `SmolTree` (base congelada + dois LoRA por projeção) e `SmolTreeFull` (modelo nativo treinável, dois módulos reais por camada, sem LoRA). |
-| `train_smol_tree_full.py` | Treino completo (todos os pesos, sem LoRA) do `SmolTreeFull`: a árvore define D e o modelo é derivado dela. |
+| `train_smol_tree_full.py` | Treino completo (todos os pesos, sem LoRA) do `SmolTreeFull`: a árvore define D e o modelo é derivado dela. `--attention dense\|flex\|fa4` escolhe quem calcula a atenção. |
+| `tree_attention.py` | Atenção restrita que só calcula os blocos com células visíveis: consultas e chaves reordenadas por (nó, posição) e um `BlockMask` consumido pela FlexAttention do PyTorch ou pelo FlashAttention-4 do Kernel Hub (`kernels-community/flash-attn4`). Também mede, por camada, a fração de blocos calculados. |
 | `finetune_smol_tree.py` | Fluxo do adaptador: base congelada + LoRA por caminho. Aqui a árvore é suavizada para caber no número de camadas da base. |
 | `attention_matrix.py` | Matriz de atenção completa (todas as camadas somadas), com a máscara real de cada camada. |
 | `copy_task.py` | Probe de cópia (indução): `TreeLM` contra um Transformer denso. |
@@ -35,7 +36,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-353 testes passam (Python 3.12.16, torch 2.15.0, numpy 2.5.5, matplotlib 3.11.2, transformers 5.26.0, pytest 9.2.0; 43 s em 2 núcleos de CPU). Sem `transformers`, alguns módulos de teste são pulados.
+417 testes passam e 1 é pulado (o do `mask_mod` em CuTe, que precisa do `cutlass`), com Python 3.12.16, torch 2.15.0, numpy 2.5.5, matplotlib 3.11.2, transformers 5.26.0 e pytest 9.2.0, em 46 s em 2 núcleos de CPU. Sem `transformers`, alguns módulos de teste são pulados.
 
 ## Árvore e figura com dados reais
 
@@ -57,7 +58,39 @@ python count_shards.py -V 100278 \
 
 Os shards são arrays crus sem cabeçalho (um `.npy` com cabeçalho é recusado); o dtype padrão é o menor inteiro sem sinal que cabe `V-1`, a mesma regra do OLMo-core (`-d` muda). A lista aceita `CAMINHO` ou `ROTULO,CAMINHO`, com `{TOKENIZER}` trocado por `--tokenizer-id`. Transferência truncada (Content-Length), 408/425/429 e 5xx são repetidos com espera exponencial (`--retries`); outros 4xx e IDs fora do vocabulário param a execução. Com `--state`, rodar de novo retoma só os shards que faltam. O caminho por URL foi testado só contra um servidor HTTP local: olmo-data.org não estava acessível no ambiente onde o código foi escrito.
 
+## Atenção esparsa com o Kernel Hub
+
+Na ordem original das posições as células visíveis ficam espalhadas: na simulação abaixo, os 528 blocos 128 × 128 de uma atenção causal de 4096 tokens têm todos alguma célula visível em todas as camadas, então um kernel por blocos não pula nada. `tree_attention.py` reordena, em cada camada, as consultas por (nó do caminho, posição) e as chaves por (nó do token, posição), com a chave 0 (o sink do SmolLM3) na frente. Nessa ordem as chaves visíveis a uma consulta formam um intervalo `[lo, hi]` mais a chave 0, e só os blocos dos mesmos grupos têm células visíveis. Os blocos são exatos: um bloco é listado se tem alguma célula visível e marcado como cheio (sem avaliar máscara) se todas as suas células são visíveis.
+
+```
+pip install kernels nvidia-cutlass-dsl "apache-tvm-ffi>=0.1.11"
+python train_smol_tree_full.py --tree tree.json --dtype bf16 --attention fa4    # H100/H200, B200/B300
+python train_smol_tree_full.py --tree tree.json --attention flex                # A100, RTX 30/40 (Triton)
+python tree_attention.py --tree tree.json --seq-len 4096 --bench                # fração de blocos e tempos
+```
+
+No código: `model.set_attention("fa4")` (ou `"flex"`, `"dense"`). O backend `fa4` carrega o kernel com `kernels.get_kernel("kernels-community/flash-attn4", version=2)` e passa um `mask_mod` em CuTe que lê `lo`/`hi` como `aux_tensors`, mais os blocos como `block_sparse_tensors` (forward) e `block_sparse_tensors_bwd` (backward).
+
+| GPU | `fa4` (Kernel Hub) | `flex` (PyTorch) |
+|---|---|---|
+| SM90 (H100/H200) | forward e backward, blocos 128 × 128 | forward e backward |
+| SM100/SM103 (B200/B300) | forward e backward, blocos 256 × 128 | forward e backward |
+| SM8x (A100, RTX 30/40) | só forward, blocos 128 × 64 | forward e backward |
+| SM120 (RTX 50) | sem blocos esparsos: recusado | forward e backward |
+
+O que foi verificado aqui, sem GPU e sem acesso ao Hub:
+
+- a máscara do layout é idêntica à do `SmolTree` em todas as camadas, e os blocos são exatos;
+- a mesma conta feita só nos blocos listados (emulação em PyTorch) dá a mesma saída e os mesmos gradientes que a máscara densa, inclusive no `SmolTreeFull` inteiro; a FlexAttention na CPU dá a mesma saída (a CPU não tem backward nem pula blocos);
+- o backend `fa4` cumpre o contrato do `flash_attn_func` diante de um módulo substituto (formatos, int32, `aux_tensors`, blocos nos dois sentidos);
+- o código-fonte do flash-attn4 (repositório `huggingface/kernels-community`, commit `4003e9f`, de onde sai a versão 2 do Hub) compila com esse `mask_mod` e esses blocos, em `FakeTensorMode`: forward e backward para SM90, só o forward para SM80 (o backward do kernel não existe abaixo de SM90). Uma máscara quebrada de propósito falha na compilação, então o `mask_mod` entra mesmo no kernel. SM100 não pôde ser compilado aqui (precisa do driver da NVIDIA).
+
+Nada rodou numa GPU: o tempo real e a exatidão numérica do kernel ficam para o `--bench` e para os testes numa máquina com CUDA.
+
+Em simulação (contagens Zipf com V = 100.278, sequência de 4096 tokens sorteados i.i.d., blocos 128 × 128), as 20 camadas calculam em média 23,8% dos blocos de uma atenção causal densa: 100% na camada 1, 60% na 2 e entre 13% e 18% da sexta em diante (71 dos 528 blocos na última). Texto real repete tokens em rajadas, então esses números mudam com dados reais.
+
 ## Estado e limitações
 
-- As máscaras só restringem a atenção; não há kernel esparso, então não há economia de FLOPs.
+- Com `--attention flex` ou `fa4`, a atenção pula os blocos sem células visíveis; as projeções e o FFN continuam rodando para todos os tokens (um dos dois módulos por token, por indexação). O ganho de tempo real não foi medido.
+- `TreeLM` (`tree_lm.py`) usa um sink aprendido em vez da chave 0 e continua só com a máscara densa.
 - A árvore real (SmolLM3 + FineWeb2-HQ, ou a mistura do OLMo) ainda não foi construída. O D real depende das contagens, inclusive dos IDs sem ocorrência (peso 1).

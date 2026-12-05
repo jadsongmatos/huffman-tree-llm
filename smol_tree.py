@@ -19,6 +19,11 @@ Em ambas:
 
 O forward reimplementa as camadas do SmolLM3 (GQA, NoPE, RoPE, SwiGLU) e, sem restricao e
 com os modulos iguais, reproduz o modelo original.
+
+A atencao usa por padrao a mascara densa (B, T, T), a referencia. `set_attention("flex")` ou
+`set_attention("fa4")` troca por tree_attention: consultas e chaves reordenadas por no e um
+kernel por blocos (FlexAttention do PyTorch ou FlashAttention-4 do Kernel Hub) que so calcula
+os blocos com celulas visiveis; o resultado e o mesmo, a menos de arredondamento.
 """
 import math
 from functools import partial
@@ -28,6 +33,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+import tree_attention
 import tree_lm
 
 PROJECTIONS = (("self_attn", "q_proj", "q"), ("self_attn", "k_proj", "k"), ("self_attn", "v_proj", "k"),
@@ -111,7 +117,11 @@ def apply_rope(q, k, cos_sin):
 
 
 def attend(q, k, v, mask, scaling):
-    """q (B,H,T,dh), k e v (B,Hkv,T,dh), mask (B,T,T) booleana -> (B,T,H*dh); GQA repete as cabecas KV."""
+    """q (B,H,T,dh), k e v (B,Hkv,T,dh), mask (B,T,T) booleana -> (B,T,H*dh); GQA repete as cabecas KV.
+
+    Com um tree_attention.TreeLayout no lugar da mascara, o backend dele faz a conta."""
+    if isinstance(mask, tree_attention.TreeLayout):
+        return mask.attend(q, k, v, scaling)
     batch, heads, length, d_head = q.shape
     groups = heads // k.shape[1]
     k = k[:, :, None].expand(batch, k.shape[1], groups, length, d_head).reshape(batch, heads, length, d_head)
@@ -147,6 +157,7 @@ class TreeRunner(nn.Module):
         self.spec = spec
         self.restrict = restrict
         self.grad_checkpoint = False
+        self.attention_backend = None
         self.n_layers = n_layers
         self.eps = eps
         self.schedule = Schedule(n_layers, spec.layers, emit)
@@ -217,6 +228,22 @@ class TreeRunner(nn.Module):
         first_key = (torch.arange(length, device=device) == 0)[None, None, :]
         return causal & ((query_node[:, :, None] == key_node[:, None, :]) | first_key)
 
+    def set_attention(self, backend="dense", **options) -> None:
+        """"dense" (mascara (B, T, T), a referencia) ou um backend de tree_attention: "flex", "fa4",
+        "emulate" ou um objeto com `block` e `__call__(q, k, v, layout, scaling)`."""
+        if isinstance(backend, str):
+            backend = None if backend == "dense" else tree_attention.make_backend(backend, **options)
+        self.attention_backend = backend
+
+    def _plan(self, query_node, key_node):
+        """Mascara densa ou TreeLayout (no backend escolhido) da camada."""
+        backend = self.attention_backend
+        if backend is None:
+            return self._mask(query_node, key_node)
+        if not self.restrict:
+            query_node = key_node = torch.zeros_like(query_node)
+        return tree_attention.TreeLayout(query_node, key_node, backend.block, backend)
+
     def attention_masks(self, tokens, targets):
         """Mascara de cada camada com teacher forcing (para inspecao e teste)."""
         return [self._mask(self.anc[targets, decided + 1], self.anc[tokens, decided + 1])
@@ -234,6 +261,7 @@ class TreeRunner(nn.Module):
         cos_sin = self._rotary(h, positions)
         last_node = torch.zeros(batch, dtype=torch.long, device=device)
         logits, actives = [], []
+        plans = {}                     # camadas com os mesmos bits decididos tem a mesma mascara
         for layer in range(1, self.n_layers + 1):
             decided = schedule.decided[layer]
             query_node = self.anc[targets, decided + 1]
@@ -243,7 +271,9 @@ class TreeRunner(nn.Module):
                 query_node, query_last = query_node.clone(), query_last.clone()
                 query_node[:, -1] = last_node
                 query_last[:, -1] = self.node_lastbit[last_node]
-            mask = self._mask(query_node, key_node)
+            if decided not in plans:
+                plans[decided] = self._plan(query_node, key_node)
+            mask = plans[decided]
             qbits = query_last if decided >= 1 else None
             kbits = self.lastbit[tokens, decided + 1] if decided >= 1 else None
             step = partial(self._layer, layer - 1)

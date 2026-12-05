@@ -31,7 +31,7 @@ def test_trains_every_parameter_end_to_end(tiny_setup, tmp_path, capsys):
     assert header["base_layers"] == 20 and header["restrict"] is True
     assert header["layers"] == header["tree_depth"]            # a arvore decide as camadas
     assert header["tree_source"] == "corpus" and len(header["layer_map"]) == header["layers"]
-    assert math.isfinite(header["baseline_nll"]) and header["dtype"] == "fp32"
+    assert math.isfinite(header["baseline_nll"]) and header["dtype"] == "fp32" and header["attention"] == "dense"
     assert [e["step"] for e in evaluations] == [0, 2, 4]
     assert all(math.isfinite(e["val_nll"]) for e in evaluations)
 
@@ -43,6 +43,16 @@ def test_trains_every_parameter_end_to_end(tiny_setup, tmp_path, capsys):
     assert not any("lora" in key for key in state)
     codes = json.loads((tmp_path / "out" / "codes.json").read_text())
     assert len(codes["codes"]) == header["vocab"]
+
+
+def test_the_attention_option_reaches_the_model(tiny_setup, tmp_path, capsys, monkeypatch):
+    model_dir, corpus = tiny_setup
+    chosen = []
+    original = tf.smol_tree.SmolTreeFull.set_attention
+    monkeypatch.setattr(tf.smol_tree.SmolTreeFull, "set_attention",
+                        lambda self, backend="dense", **options: chosen.append(backend) or original(self, backend, **options))
+    run(model_dir, corpus, tmp_path / "out", "--steps", "0", "--attention", "dense")
+    assert chosen == ["dense"]
 
 
 def test_from_scratch_starts_at_the_unigram_prior(tiny_setup, tmp_path, capsys):
@@ -68,6 +78,17 @@ def test_rejects_invalid_arguments(tiny_setup, tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         run(model_dir, corpus, tmp_path / "out", "--accum", "0")
     assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("extra, message", [(["--attention", "fa4"], "bf16"),
+                                            (["--attention", "fa4", "--dtype", "bf16"], "CUDA"),
+                                            (["--attention", "flex"], "CUDA")])
+def test_sparse_attention_backends_need_cuda_and_fa4_needs_bf16(tiny_setup, tmp_path, capsys, extra, message):
+    model_dir, corpus = tiny_setup
+    with pytest.raises(SystemExit) as excinfo:
+        run(model_dir, corpus, tmp_path / "out", *extra)
+    assert excinfo.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_resume_continues_exactly_where_it_stopped(tiny_setup, tmp_path, capsys):

@@ -6,3 +6,7 @@ tokenizers
 pytest
 # só para o streaming do FineWeb2-HQ (build_tree.py, token_partition.py, treino)
 datasets
+# opcional, só para --attention fa4 (FlashAttention-4 do Kernel Hub; GPU NVIDIA SM90/SM100):
+# kernels
+# nvidia-cutlass-dsl
+# apache-tvm-ffi>=0.1.11
