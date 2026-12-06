@@ -8,8 +8,11 @@ torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 tokenizers = pytest.importorskip("tokenizers")
 
+import smol_tree  # noqa: E402
 import train_smol_tree_full as tf  # noqa: E402
+import tree_lm  # noqa: E402
 from test_finetune_smol_tree import tiny_setup  # noqa: E402,F401  (fixture do modelo e corpus minusculos)
+from test_smol_tree_full import make_base, random_batch, random_counts  # noqa: E402
 
 
 def run(model_dir, corpus, out_dir, *extra):
@@ -134,3 +137,89 @@ def test_rejects_a_tree_for_another_vocabulary(tiny_setup, tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         run(model_dir, corpus, tmp_path / "out", "--tree", str(tmp_path / "tree.json"))
     assert excinfo.value.code == 1
+
+
+# --- otimizador: Muon nas matrizes das camadas, AdamW no resto ---------------------------------
+
+MUON = {"lr": 0.02, "weight_decay": 0.1, "adjust_lr_fn": "match_rms_adamw"}
+
+
+def test_per_module_muon_is_torch_muon_on_plain_matrices():
+    generator = torch.Generator().manual_seed(0)
+    start = torch.randn(6, 4, generator=generator)
+    ours, reference = torch.nn.Parameter(start.clone()), torch.nn.Parameter(start.clone())
+    optimizer, torch_muon = tf.PerModuleMuon([ours], **MUON), torch.optim.Muon([reference], **MUON)
+    for _ in range(3):
+        grad = torch.randn(6, 4, generator=generator)
+        ours.grad, reference.grad = grad.clone(), grad.clone()
+        optimizer.step()
+        torch_muon.step()
+
+    assert torch.equal(ours, reference)
+
+
+def test_per_module_muon_orthogonalizes_each_module_as_its_own_matrix():
+    """Each module of a (modules, d_in, d_out) weight takes torch.optim.Muon's step on that matrix alone."""
+    generator = torch.Generator().manual_seed(0)
+    start = torch.randn(2, 6, 4, generator=generator)
+    stacked = torch.nn.Parameter(start.clone())
+    alone = [torch.nn.Parameter(start[m].clone()) for m in range(2)]
+    joint = torch.nn.Parameter(start.reshape(12, 4).clone())       # os dois modulos como uma matriz so
+    optimizers = [tf.PerModuleMuon([stacked], **MUON), torch.optim.Muon(alone, **MUON), torch.optim.Muon([joint], **MUON)]
+    for _ in range(3):
+        grad = torch.randn(2, 6, 4, generator=generator)
+        stacked.grad, joint.grad = grad.clone(), grad.reshape(12, 4).clone()
+        for m, p in enumerate(alone):
+            p.grad = grad[m].clone()
+        for optimizer in optimizers:
+            optimizer.step()
+
+    assert all(torch.equal(stacked[m], alone[m]) for m in range(2))
+    assert optimizers[0].state[stacked]["momentum_buffer"].shape == stacked.shape
+    assert not torch.allclose(stacked, joint.view(2, 6, 4), atol=1e-3)   # ortogonalizar junto e outra conta
+
+
+def test_per_module_muon_refuses_vectors_and_validates_options_like_torch():
+    with pytest.raises(ValueError, match="matrizes"):
+        tf.PerModuleMuon([torch.nn.Parameter(torch.zeros(3))])
+    with pytest.raises(ValueError):
+        tf.PerModuleMuon([torch.nn.Parameter(torch.zeros(2, 3, 4))], lr=-1.0)
+
+
+def test_muon_takes_the_layer_matrices_and_adamw_everything_else():
+    spec = tree_lm.TreeSpec.from_counts(random_counts(24))
+    model = smol_tree.SmolTreeFull.from_base(make_base(spec.vocab, spec.layers + 2), spec)
+    muon, adamw = tf.make_optimizers(model, lr=1e-3, weight_decay=0.1)
+    in_muon = {id(p) for group in muon.param_groups for p in group["params"]}
+    in_adamw = {id(p) for group in adamw.param_groups for p in group["params"]}
+
+    assert in_muon == {id(m.weight) for m in model.modules() if isinstance(m, tree_lm.ModuleLinear)}
+    assert len(in_muon) == 7 * model.n_layers and all(p.ndim == 3 for group in muon.param_groups for p in group["params"])
+    assert in_adamw == {id(p) for p in model.parameters()} - in_muon
+    assert {id(model.embed.weight), id(model.node_weight), id(model.node_bias)} <= in_adamw
+    assert muon.defaults["adjust_lr_fn"] == "match_rms_adamw" and muon.defaults["weight_decay"] == 0.1
+    assert [group["weight_decay"] for group in adamw.param_groups] == [0.1, 0.0]
+    assert all(p.ndim < 2 for p in adamw.param_groups[1]["params"])     # vieses e ganhos sem decaimento
+
+
+def test_muon_and_adamw_train_the_model_and_separate_the_modules():
+    counts = random_counts(24)
+    spec = tree_lm.TreeSpec.from_counts(counts)
+    model = smol_tree.SmolTreeFull.from_base(make_base(spec.vocab, spec.layers + 2), spec)
+    model.init_head(counts)
+    sequence = random_batch(spec, batch=4, length=13, seed=3)[0]
+    tokens, targets = sequence[:, :-1], sequence[:, 1:]
+    optimizers = tf.make_optimizers(model, lr=3e-3, weight_decay=0.0)
+    first = model.loss(tokens, targets).item()
+    for _ in range(40):
+        for optimizer in optimizers:
+            optimizer.zero_grad()
+        loss = model.loss(tokens, targets)
+        loss.backward()
+        for optimizer in optimizers:
+            optimizer.step()
+
+    assert loss.item() < 0.8 * first
+    # primeira camada com dois modulos (comecam como copias): os dois recebem tokens neste lote
+    layer = next(layer for layer in model.layers if layer.q.weight.shape[0] == 2)
+    assert not torch.equal(layer.q.weight[0], layer.q.weight[1])

@@ -146,7 +146,7 @@ def main(argv=None):
     torch.manual_seed(args.seed)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    base = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device).eval()
+    base = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
     vocab, n_layers = base.config.vocab_size, base.config.num_hidden_layers
 
     texts = load_texts(args)

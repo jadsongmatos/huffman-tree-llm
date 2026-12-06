@@ -1,7 +1,7 @@
-torch
+torch>=2.9  # torch.optim.Muon (train_smol_tree_full.py)
 numpy
 matplotlib
-transformers>=4.53
+transformers>=4.56  # from_pretrained(dtype=...)
 tokenizers
 pytest
 # só para o streaming do FineWeb2-HQ (build_tree.py, token_partition.py, treino)

@@ -23,7 +23,7 @@ Figura gerada com `python attention_matrix.py -o figuras/matriz_atencao_completa
 | `count_shards.py` | Mesma árvore a partir de shards já tokenizados (arrays crus de IDs, formato OLMo-core), locais ou por http(s) em streaming, em paralelo e retomável (`--state`). Não carrega o tokenizador nem o torch para contar. |
 | `tree_lm.py` | Referência não otimizada em PyTorch: cada camada é um nível da árvore. Fixa a semântica e permite testar as invariantes. |
 | `smol_tree.py` | O desenho sobre o SmolLM3: `SmolTree` (base congelada + dois LoRA por projeção) e `SmolTreeFull` (modelo nativo treinável, dois módulos reais por camada, sem LoRA). |
-| `train_smol_tree_full.py` | Treino completo (todos os pesos, sem LoRA) do `SmolTreeFull`: a árvore define D e o modelo é derivado dela. `--attention dense\|flex\|fa4` escolhe quem calcula a atenção. |
+| `train_smol_tree_full.py` | Treino completo (todos os pesos, sem LoRA) do `SmolTreeFull`: a árvore define D e o modelo é derivado dela. `--attention dense\|flex\|fa4` escolhe quem calcula a atenção. Otimizador: Muon do PyTorch nas matrizes das camadas, com cada um dos dois módulos ortogonalizado como matriz própria, e AdamW no embedding, na cabeça hierárquica e nos vetores. |
 | `tree_attention.py` | Atenção restrita que só calcula os blocos com células visíveis: consultas e chaves reordenadas por (nó, posição) e um `BlockMask` consumido pela FlexAttention do PyTorch ou pelo FlashAttention-4 do Kernel Hub (`kernels-community/flash-attn4`). Também mede, por camada, a fração de blocos calculados. |
 | `finetune_smol_tree.py` | Fluxo do adaptador: base congelada + LoRA por caminho. Aqui a árvore é suavizada para caber no número de camadas da base. |
 | `attention_matrix.py` | Matriz de atenção completa (todas as camadas somadas), com a máscara real de cada camada. |
@@ -41,7 +41,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-445 testes passam e 1 é pulado (o do `mask_mod` em CuTe, que precisa do `cutlass`), com Python 3.12.16, torch 2.15.0, numpy 2.5.5, matplotlib 3.11.2, transformers 5.26.0 e pytest 9.2.0, em 78 s em 2 núcleos de CPU; 42 s são da simulação Zipf de `test_tools.py`, que confere os números citados abaixo. Sem `transformers`, alguns módulos de teste são pulados.
+451 testes passam com Python 3.12.16, torch 2.15.0, numpy 2.5.5, matplotlib 3.11.2, transformers 5.26.0, pytest 9.2.0 e nvidia-cutlass-dsl 4.9.0, em 98 s na CPU (com as GPUs escondidas). Sem o `cutlass`, o teste do `mask_mod` em CuTe é pulado. Boa parte do tempo é da simulação Zipf de `test_tools.py`, que confere os números citados abaixo. Sem `transformers`, alguns módulos de teste são pulados. O treino precisa do `torch.optim.Muon` (torch 2.9 ou mais novo).
 
 ## Árvore e figura com dados reais
 
