@@ -1,0 +1,351 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A research prototype: an LLM whose vocabulary is a **Huffman tree built only from token frequencies
+in the dataset** (no training involved). Tree depth D = number of layers; layer k+1 corresponds to
+tree level k. Each layer emits one bit of the next token's Huffman code. This is a hierarchical
+softmax spread across the layers, and there is **no LM head**. Attention in a layer only reads the
+keys in the subtree of the path decided so far, so it gets more selective with depth. Each layer
+has **two weight modules**, and the path picks one of them per token.
+
+This is its own git repo (nested inside `DLGDN2/`, but unrelated to the parent's
+`looped_qwen_gdn2` project and its CLAUDE.md). The README, docstrings, comments and commit messages
+are in Brazilian Portuguese. Code comments are mostly unaccented and the README is accented. Match
+that. Test names and test docstrings are in English.
+
+Only the dense-attention path has run on a GPU, all of it on the H100 (below):
+- 8-step runs of the real config, all-AdamW on 2026-12-05 and Muon on 2026-12-06;
+- an 8-step run of the `--emit end` control;
+- a 20-epoch memorization run on the Bible, 2026-12-06.
+
+The flex and fa4 backends, their speedups, and the FA4 kernel's numerical correctness are all
+unmeasured.
+
+## Commands
+
+```bash
+pip install -r requirements.txt
+pytest -q                                   # 467 pass, ~90s on an idle CPU (5 min with the box loaded); 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
+pytest -q test_tree_attention.py            # one module
+pytest -q test_tree_lm.py -k incremental    # one test by name
+```
+
+On the H100 box, use the project venv and hide the GPUs so the suite stays off the shared cards:
+`CUDA_VISIBLE_DEVICES="" .venv/bin/python -m pytest -q`.
+
+The tests are fully offline. They build tiny `SmolLM3Config`s and local tokenizers in `tmp_path`,
+and they never download anything. About 42s of the run is the Zipf simulation in `test_tools.py`.
+Without `transformers`, several test modules skip via `importorskip`.
+
+Pipeline with real data (these need HF access):
+
+```bash
+python build_tree.py -t HuggingFaceTB/SmolLM3-3B-Base -c por_Latn -o tree.json
+python train_smol_tree_full.py --tree tree.json --attention dense|flex|fa4 [--dtype bf16]
+python tree_attention.py --tree tree.json --seq-len 4096 [--bench]   # block fraction per layer; --bench needs CUDA
+python attention_matrix.py -o figuras/matriz_atencao_completa.png      # regenerates the README figure
+```
+
+`count_shards.py` builds the same tree from pre-tokenized raw shards (OLMo-core format, local or
+HTTP). It can resume with `--state` and loads neither torch nor the tokenizer to count.
+
+Verification tooling in `tools/` (run from the repo root; outputs are checked into
+`tools/resultados/` and `tools/mutacao/resultados/`):
+
+```bash
+python tools/mutacao/executar.py tree_attention            # mutation test one list
+python tools/mutacao/executar.py attention_matrix --checar # only check that mutants still apply
+python tools/simulacao_zipf.py > tools/resultados/simulacao_zipf.json
+```
+
+**Keeping the mutation lists in sync:** `test_tools.py` asserts that every mutant snippet in
+`tools/mutacao/mutantes_*.py` still occurs **exactly once** in the code. Editing `count_shards.py`,
+`attention_matrix.py`, `tree_attention.py`, `smol_tree.py` or `train_smol_tree_full.py` can
+therefore break `test_tools.py`. If it does, update the mutant's snippet; do not delete the
+mutant. `test_tools.py` also asserts that the Zipf simulation reproduces the numbers quoted in the
+README, so a change to block layout logic must update both the README and the saved JSON.
+
+## Running on the shared H100 box (this machine)
+
+Verified 2026-12-06. The project has its own venv, `.venv` (gitignored), with the **newest release
+of every dependency**, which is the user's standing preference: torch 2.15.0+cu132, transformers
+5.26.0, datasets 5.2.0, triton 3.9.0, and the optional `fa4` deps (`kernels` 0.19.1,
+`nvidia-cutlass-dsl` 4.9.0, `apache-tvm-ffi` 0.1.16). It does not touch the parent project's
+conda env. It also needs none of that env's workarounds: there is no torchvision/torchaudio to
+hide (the old `huffman_runs/shim`), and no `LD_LIBRARY_PATH` for pyarrow's GLIBCXX.
+
+```bash
+B=/home/jovyan/compartilhado/DLGDN2
+export HF_HOME=$B/hf_cache                # SmolLM3-3B-Base is cached here; / is an ephemeral overlay
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export CUDA_VISIBLE_DEVICES=<n>           # before python starts; all GPUs are shared with others
+.venv/bin/python train_smol_tree_full.py --tree $B/huffman_runs/tree_por_Latn_5000.json \
+    --dtype bf16 --grad-checkpoint --out-dir $B/huffman_runs/<run>
+```
+
+### The venv's interpreter lives on the volume
+
+`/` is an ephemeral overlay. The first `.venv` pointed at a uv-managed Python under
+`/root/.local/share/uv`, which disappeared with the container and left the venv dead: a dangling
+`python` and an empty site-packages. The parent env's `python3.12` cannot seed a venv either,
+because it is itself derived from that same vanished install. uv and CPython 3.12.16 now live under
+`$B/huffman_runs/` (`uv/`, `python/`). To rebuild:
+
+```bash
+$B/env/bin/python3.12 -m pip install --target $B/huffman_runs/uv uv     # only if huffman_runs/uv is gone
+export UV_PYTHON_INSTALL_DIR=$B/huffman_runs/python UV_CACHE_DIR=$B/huffman_runs/uv_cache
+UV=$B/huffman_runs/uv/bin/uv
+$UV python install 3.12 && $UV venv --python 3.12 --managed-python .venv
+$UV pip install --python .venv/bin/python -U -r requirements.txt kernels nvidia-cutlass-dsl "apache-tvm-ffi>=0.1.11"
+```
+
+torch 2.15.0 ships only `cu132` and `cu134` builds, and the driver here is 580.178 (CUDA 13.0).
+The `cu132` build, the PyPI default, runs on it through CUDA minor-version compatibility: a bf16
+matmul, a `torch.compile`d triton kernel and the training run below all worked on the H100.
+
+### The tree
+
+`huffman_runs/tree_por_Latn_5000.json` was built with the `build_tree` defaults (5,000 por_Latn
+docs, 2.78M tokens):
+- D = 22, and 98,773 of the 128,256 IDs never occur.
+- `SmolTreeFull` has 3.885B params with `--emit even` and 2.244B with `--emit end`.
+- Baseline SmolLM3 val NLL is 2.0407.
+
+### Memory and speed, measured (bf16, default 4×256 batch, dense attention)
+
+**With Muon (2026-12-06, `.venv`, torch 2.15), the real D = 22 config with `--grad-checkpoint`,
+8 steps:**
+- Peak is **23.74 GiB** (24.33 reserved), against 36.32 GiB with the old all-AdamW optimizer below.
+- That 12.6 GiB drop is what the state sizes predict, about 13.4 GB:
+  - Muon keeps one bf16 buffer for its 3.359B params, where AdamW kept two.
+  - AdamW still keeps two buffers, but only for the other 0.526B params.
+  - AdamW's foreach temporary now covers only those 0.526B.
+- Muon's step took **0.84–0.98 s**: Newton–Schulz runs on 2 modules × 7 projections × 22 layers.
+  AdamW's step took 0.02 s.
+- Other jobs held GPU 3 at 100% during this run, so the total time per step was not measured
+  cleanly.
+- fp32 would need ~12 B/param on the Muon side and 16 on the AdamW side: ~45 GiB before
+  activations. That is an estimate, not a run.
+
+**Before Muon (2026-12-05, all-AdamW, parent conda env), same config:**
+- Peak through backward is 29.09 GiB, which is 8 B/param plus 0.14 GiB.
+- Peak during `optimizer.step()` is **36.32 GiB**. The default AdamW is foreach, and its step
+  allocates a temporary the size of all params, another 2 B/param.
+- Fused AdamW would remove that temporary and bring the peak down to ~29.1 GiB. That is inferred:
+  on the control, the fused step peak equalled the backward peak.
+
+**The `--emit end` control (2.244B params):**
+- With checkpointing and fused AdamW it peaked at 16.86 GiB. Fused AdamW was enabled through a
+  wrapper, because the repo uses the default AdamW.
+- Without checkpointing, forward/backward added ~9.4 GiB.
+
+With all-AdamW, fp32 was out at 16 B/param.
+
+**Step-0 NLL is worse than uniform.** Before any optimizer step, the D = 22 model built by
+`from_base` + `init_head` scores val NLL **14.24**. That is above the uniform 11.76 (ln 128256),
+and the base model scores 2.14 on the same 50 docs. 8 Muon steps bring it to 13.32. Step 0 does
+not depend on the optimizer. Not investigated: dropping 14 of 36 layers through `layer_map` and
+restricting attention both change `h` before the head ever sees it.
+
+**Speed — measure on a quiet GPU, or the number is the other jobs' load.** The first runs took
+4.8–6.4 s/step and 17.6 s per eval pass (16 batches) on a GPU other jobs held at 100%. On a nearly
+idle H100 (GPU 1 at ~5%, 2026-12-06), the same D = 22 Muon config, steps 2–11 of 12 (the A/B swapped
+`ModuleLinear.forward` in one process):
+
+| `ModuleLinear` path | s/step, mean (median) | eval pass | peak |
+| --- | --- | --- | --- |
+| boolean masks (reference, CPU/fp32 path) | 1.04 (1.34) | 2.6 s | 23.74 GiB |
+| `F.grouped_mm` (CUDA bf16 default) | **0.67 (0.72)** | 1.2 s | 23.74 GiB |
+
+So most of the old 4.8–6.4 s was the shared GPU, and the syncs cost about a third of a quiet step.
+The mask path syncs 7 times in forward and 5 in backward per 2-module call, counted with
+`torch.cuda.set_sync_debug_mode`: ~2,800 per step at D = 22 with `--grad-checkpoint` (the recompute
+repeats the forward). The parent project documents the same failure under "GPU→CPU syncs are the
+expensive mistake here". The NLL agrees to bf16 noise (13.2454 vs 13.2451 at step 0).
+
+### Memorizing the Bible (`--val-docs 0`)
+
+Can the D-layer tree model store a corpus verbatim? `--val-docs 0` trains on every document and
+evaluates on the training text itself, in windows spread over the whole corpus (`eval_windows(...,
+spread=True)`), so `val_nll` becomes training NLL.
+
+- **Corpus:** `tools/preparar_biblia.py -o $B/huffman_runs/biblia/biblia.txt` downloads the public
+  domain Bíblia Portuguesa Mundial from eBible.org. It keeps the 66 protestant-canon books, one
+  chapter per document and one verse per line as `Livro C:V texto`. That is 1,189 documents and
+  31,103 verses, 1,466,056 tokens, of which only 6,872 IDs are distinct.
+- **Train with `--max-chars 0 --max-docs 0`.** The default `--max-chars 4000` cuts every long
+  chapter and silently drops 15% of the text (1.24M of the 1.47M tokens survive). The model would
+  then be scored on text it never saw. `memorizacao.py` checks the saved tree's counts against the
+  corpus and reports `corpus_do_treino`.
+- **Tree:** built from the Bible's own counts (no `--tree`). D = 21, at 9.49 bits per token, against
+  10.47 with the FineWeb tree. The model has 3.728B params, 3.203B of them on Muon.
+- **Baseline: SmolLM3-3B-Base already scores NLL 0.7387 (ppl 2.09) on this text**, probably because
+  the Bible is in its pre-training data. That is the bar, not the uniform 11.76.
+- **Run** `$B/huffman_runs/biblia_d21_s1024/`:
+  - `retomar.sh` is idempotent: it resumes from `checkpoint.pt`. After a container restart, run
+    `GPU=<n> setsid nohup ./retomar.sh >> treino.log 2>&1 < /dev/null &`.
+  - Recipe: 4×1024 tokens per step, 20 epochs = 7,160 steps, the default lr 1e-3, an eval every
+    179 steps and a checkpoint every 716.
+  - Speed: **1.05 s/step** on a GPU shared with other jobs, so one epoch takes ~6 min, at a
+    22.87 GiB peak. On an H100 that was idle at launch, the resumed part ran 2,864 steps in 33 min:
+    **~0.7 s/step**, evals and checkpoints included.
+  - NLL went 13.61 → 9.20 → 6.22 at steps 0/10/20.
+  - **Finished on 2026-12-06 at val NLL 0.0498 (ppl 1.051) after 20 epochs**, ~15× below the base's
+    0.7387. It passed the base at epoch 6, and the curve flattens at the end:
+
+    | epoch | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 |
+    | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+    | val NLL | 1.760 | 1.063 | 0.712 | 0.433 | 0.257 | 0.133 | 0.082 | 0.063 | 0.052 | 0.050 |
+
+  - A container restart killed it at step 4,296. `retomar.sh` resumed it from that checkpoint, and
+    the NLL kept falling across the seam: 0.1333 at step 4,296, then 0.1103 at 4,475.
+  - The run dir keeps `model.pt` (7.5 GB), `treino.log`, and `checkpoint.pt` at step 7,160 (16 GB,
+    with the optimizer state, to train further).
+  - **Not measured yet:** how many verses it reproduces verbatim. A mean NLL of 0.05 does not say.
+    Run `tools/memorizacao.py` on `model.pt`.
+- **`tools/memorizacao.py --out-dir <run> --text-file biblia.txt`** reads `model.pt`, or
+  `checkpoint.pt` mid-run. It reports:
+  - the per-token NLL of the whole corpus, in 1024 windows at a stride of 512;
+  - the fraction of tokens and of whole verses with every token at p > 0.5, which greedy decoding
+    reproduces exactly;
+  - greedy generation of sampled verses from two prompts: the previous verse plus the reference, or
+    the reference alone after an EOS.
+
+  It took 140 s on the H100. The NLL it measures agreed with the run's `val_nll` at step 20
+  (6.198 vs 6.220).
+
+### Other traps
+
+- After HF streaming, exit can die in finalization with `Fatal Python error: PyGILState_Release`.
+  It comes from a `datasets` background thread, and by then every output has been written.
+- `fa4`'s optional deps are installed in `.venv`, but `fa4` itself has still never run on a GPU.
+
+## Architecture
+
+Dependency chain: `adaptive_huffman` → `adaptive_dataset` → `token_partition` (Huffman codes)
+→ `tree_lm` (`TreeSpec`, reference model) → `tree_attention` → `smol_tree` → `finetune_smol_tree` /
+`build_tree` → `train_smol_tree_full`. `build_tree` and `train_smol_tree_full` reuse helpers from
+`finetune_smol_tree` (`ft.load_texts`, `ft.tokenize`, `ft.die`).
+
+- **`TreeSpec`** (`tree_lm.py`) is the shared vocabulary-tree representation. It turns a list of
+  codes (one per token ID) into tensors:
+  - Node IDs are ordered by (depth, prefix), with the root at 0.
+  - `anc[y, l]` is token y's node at depth `min(l-1, len(code))`.
+  - `bit_table[y, l]` is bit l of y's code, or -1 when the code is shorter.
+  - `lastbit` gives the module selector.
+  - `child`, `node_token` and `router_row` are indexed by node; `router_row` is -1 on leaves.
+
+  Every model registers these as non-persistent buffers.
+- **`tree_lm.ModuleLinear`** on CUDA in bf16 sorts the tokens by module and runs one
+  `F.grouped_mm`, with the group ends counted on the GPU, so no size crosses to the host. The
+  boolean-mask loop is the reference and the CPU/fp32 path. A CUDA-only test compares outputs and
+  grads with an fp32 reference, including a module that receives no tokens (its grad must be 0).
+- **`tree_lm.TreeLM`** is the unoptimized reference that pins down the semantics: a learned sink,
+  dense masks, and an incremental `step`/KV cache path. Tests check that the parallel path and the
+  incremental path agree.
+- **`smol_tree.TreeRunner`** is the common core for the SmolLM3 variants. It owns the schedule, the
+  hierarchical head, the masks, the parallel forward (`_run`), the loss and generation. Subclasses
+  supply `_embed`, `_rotary`, `_layer` and `_unembedding`:
+  - `SmolTree` is a frozen pretrained base plus per-path `PathLoRA` on all 7 projections.
+  - `SmolTreeFull` is fully trainable, with two real `ModuleLinear` weight sets per layer and no LoRA.
+    `from_base` copies pretrained weights (both modules start identical) and uses `layer_map` to
+    derive a D-layer model from the base's layer count.
+- **`tree_attention.TreeLayout`** reorders queries by (path node, position) and keys by (token node,
+  position), with key 0 at the front. In that order, the keys visible to a query are a contiguous
+  `[lo, hi]` range plus key 0. It produces an exact `BlockMask` (partial vs full blocks).
+  - Backends: `flex` (PyTorch FlexAttention), `fa4` (FlashAttention-4 from the HF Kernel Hub, with a
+    CuTe `mask_mod` that reads `lo`/`hi` as `aux_tensors`), and `emulate` (dense PyTorch over only
+    the cells a block kernel would touch, used to test block metadata on CPU).
+  - Selected via `model.set_attention(...)`. `smol_tree.attend` dispatches on whether it received a
+    dense mask or a `TreeLayout`.
+
+### Invariants the tests enforce
+
+- **Training is teacher-forced:** the path comes from the *target*, and every layer runs in parallel.
+  At inference the path comes from the decided bits. `TreeRunner.generate` reprocesses the whole
+  sequence with `free_last=True`, so only the last position descends freely.
+- **Loss is the exact token NLL:** a sum of BCE (`softplus(z) - bit*z`) over the active bits of the
+  code. That is why `val_ppl` is directly comparable to the base model's `baseline_ppl`.
+- **Mask:** query t reads key s iff `s <= t` and the query's path node equals the key token's node at
+  that depth. In the SmolLM3 variants, **position 0 is always visible** (SmolLM3 uses its first token
+  as an attention sink, so no row is empty). `TreeLM` uses a learned sink instead.
+- **Modules:**
+  - Queries, `o`, and the FFN use the last bit of the *target path*.
+  - Keys and values use the last bit of the *input token's own code*, so Q and K of the same module
+    always meet.
+  - Layers before the first emitted bit have one module.
+- **Emission schedule (`emit_schedule`):**
+  - `"even"` spaces the D bits across `n_layers`, and the identity when `D == n_layers`. It raises if
+    D > n_layers.
+  - `"end"` emits every bit from the final layer with no restriction and no modules. It is a control
+    that isolates the cost of the hierarchical head.
+  - With `restrict=False` and identical modules, the forward reproduces the original SmolLM3 exactly.
+- **`init_head`** sets each internal node's vector to (frequency-weighted mean unembedding of the
+  right subtree) minus (the same for the left), and its bias to the log mass ratio. At h=0 the head
+  reproduces the unigram prior exactly. `init_prior` keeps only the biases.
+
+### Two ways of fixing tree depth — do not mix them
+
+- `train_smol_tree_full.py`: **the tree governs the model.** The pure Huffman code sets D, and the
+  model gets D layers. There is no smoothing.
+- `finetune_smol_tree.py` (`codes_within`): the base's layer count is fixed, so the counts get the
+  **smallest additive smoothing** (0, 1, 2, 4, …) whose Huffman depth fits.
+
+Tokens that never occur enter the tree with weight 1. `build_tree.py` writes JSON with `vocab`,
+`depth`, `counts` and `codes` (`load_tree` validates them). `train_smol_tree_full` and
+`attention_matrix --tree` consume it.
+
+### Optimizer: Muon, one matrix per module (`train_smol_tree_full` only)
+
+`make_optimizers` returns two optimizers, and the loop, the LR schedule and the checkpoint all go
+over both:
+- **Muon** (`PerModuleMuon`) takes every `ModuleLinear` weight.
+- **AdamW** (betas 0.9/0.95) takes the rest: `embed` (also the unembedding), the hierarchical head
+  (`node_weight`, `node_bias`), `emit_norm` and the RMSNorm gains. PyTorch's own Muon docs put
+  embeddings, heads and vectors on AdamW.
+
+`finetune_smol_tree.py` and `copy_task.py` still use plain AdamW.
+
+- **Each module is its own matrix.** `ModuleLinear.weight` is `(modules, d_in, d_out)`, and
+  `torch.optim.Muon` refuses `ndim != 2`.
+  - `PerModuleMuon` subclasses `torch.optim.Muon` and inherits its `step()` and its math. It
+    overrides only `_init_group`, which hands that math one 2D *view* per module of the param,
+    the grad and the 3D momentum buffer.
+  - The modules run on disjoint tokens. Orthogonalizing the stacked `(modules*d_in, d_out)` matrix
+    would couple their updates, and a test asserts that it gives a different result.
+  - Use `view`, never `reshape`/`clone`: the update is in place, so a copy would silently drop it.
+- **It leans on two private details of torch's Muon:**
+  - `step()` calls `_init_group(group, params, grads, bufs)` and then the functional `muon`.
+  - `__init__` refuses non-2D params, so `PerModuleMuon` validates the options on a throwaway 1×1
+    `Muon` and then calls `Optimizer.__init__` itself.
+
+  Tests assert the result is **bitwise** equal to `torch.optim.Muon`, both on plain matrices and
+  module by module. Rerun them after every torch upgrade.
+- **`adjust_lr_fn="match_rms_adamw"`** (Moonlight) makes Muon's update RMS match AdamW's, so
+  `--lr` and `--weight-decay` mean the same thing for both optimizers. It is also symmetric in
+  `(A, B)`. The default `"original"` scales by `sqrt(max(1, A/B))`, and on `ModuleLinear`'s
+  `(in, out)` layout, the transpose of `nn.Linear`'s, that ratio would come out inverted.
+- **Checkpoints are written to `checkpoint.pt.tmp` and renamed**, so a kill mid-write keeps the
+  previous one (D = 21: 16 GB, ~20 s to the volume). `tree.json` and `codes.json` are written
+  before step 1, so a mid-run `checkpoint.pt` can already be evaluated.
+- **Checkpoints now hold `"optimizers"`**, a list with Muon's state first and then AdamW's.
+  Checkpoints from before Muon (`"optimizer"`) do not resume.
+
+### FA4 backend support
+
+- **SM90/SM100:** forward and backward.
+- **SM8x:** forward only.
+- **SM120:** refused, because it has no block-sparse support.
+- `fa4` needs `--dtype bf16` and the optional deps `kernels`, `nvidia-cutlass-dsl` and
+  `apache-tvm-ffi>=0.1.11`.
+- `tools/compilar_fa4.py` compiles the kernel with this `mask_mod` under `FakeTensorMode` without a
+  GPU, against `kernels-community` commit `4003e9f`.
+
+## Provenance
+
+`adaptive_huffman.py`, `adaptive_dataset.py` and their tests come unmodified from the MIT
+`huffman-coding-website` project. The digest is in `referencias/`. Keep them as-is.
+`figuras/diagrama_smoltree/` is the editable source of the README diagram (a Claude design canvas).

@@ -134,6 +134,28 @@ def test_only_one_module_runs_per_token():
             assert torch.allclose(out[b, t], x[b, t] @ linear.weight[bits[b, t]], atol=1e-6)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped_mm precisa de CUDA")
+@pytest.mark.parametrize("fill", [None, 0, 1])
+def test_grouped_cuda_path_matches_the_masked_reference(fill):
+    """bf16 on CUDA takes F.grouped_mm (no host sync); outputs and grads match an fp32 reference."""
+    generator = torch.Generator().manual_seed(0)
+    linear = tree_lm.ModuleLinear(2, 64, 96).cuda().to(torch.bfloat16)
+    x = torch.randn(3, 50, 64, generator=generator).cuda().to(torch.bfloat16).requires_grad_()
+    bits = torch.randint(0, 2, (3, 50), generator=generator) if fill is None else torch.full((3, 50), fill)
+    bits = bits.cuda()
+    out = linear(x, bits)
+    out.float().square().sum().backward()
+
+    x32 = x.detach().float().requires_grad_()
+    w32 = linear.weight.detach().float().requires_grad_()
+    reference = torch.where(bits[..., None] == 1, x32 @ w32[1], x32 @ w32[0])
+    reference.square().sum().backward()
+    for ours, exact in ((out, reference), (x.grad, x32.grad), (linear.weight.grad, w32.grad)):
+        assert (ours.float() - exact).norm() <= 1e-2 * exact.norm()      # erro do bf16: ~0,2% medido
+    if fill is not None:
+        assert linear.weight.grad[1 - fill].abs().sum() == 0      # o modulo sem tokens nao recebe gradiente
+
+
 # --- invariantes ------------------------------------------------------------
 
 def test_initial_nll_is_about_one_bit_per_code_bit(spec, model):

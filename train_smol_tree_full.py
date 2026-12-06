@@ -32,8 +32,14 @@ nvidia-cutlass-dsl "apache-tvm-ffi>=0.1.11"`), que treina em SM90/SM100 e pede -
 Saida: uma linha JSON por registro em stdout (cabecalho, avaliacao inicial e uma por
 `--eval-every`); em --out-dir: model.pt (state_dict inteiro), tree.json e codes.json.
 
+Otimizador: Muon (torch.optim.Muon) nas matrizes das camadas, os pesos dos ModuleLinear, com
+cada modulo ortogonalizado como matriz propria; AdamW no resto (embedding, cabeca hierarquica,
+vieses e ganhos das normas), que o Muon nao trata. Com adjust_lr_fn="match_rms_adamw" o passo do
+Muon tem o RMS do AdamW, entao --lr e --weight-decay valem o mesmo para os dois.
+
 Memoria (estimativa, SmolLM3-3B com 34 camadas duplicadas e cabeca de 128k vetores = ~6,0 B de
-parametros): AdamW em fp32 pede ~16 bytes/parametro (~96 GB); bf16 puro, ~8 bytes (~48 GB),
+parametros, ~5,5 B deles nas camadas): o Muon guarda um buffer por parametro e o AdamW dois. Em
+fp32, ~12 bytes/parametro nas camadas e ~16 no resto (~74 GB); em bf16 puro, ~6 e ~8 (~37 GB),
 mais ativacoes. Cabe numa
 GPU de 80 GB ou com sharding (FSDP/DeepSpeed, nao incluido). Para GPU menor, use uma base
 menor da mesma familia.
@@ -53,6 +59,48 @@ import smol_tree
 import tree_lm
 
 
+class PerModuleMuon(torch.optim.Muon):
+    """torch.optim.Muon para pesos (..., A, B), como os do ModuleLinear: (modulos, d_in, d_out).
+
+    Cada modulo roda em tokens disjuntos e e uma matriz independente, entao e ortogonalizado
+    sozinho; ortogonalizar o bloco (modulos * d_in, d_out) misturaria os gradientes dos dois.
+    A conta e a do torch.optim.Muon (o `step` e herdado), que recebe uma vista 2D por matriz do
+    parametro, do gradiente e do buffer de momento. O construtor dele recusa p.ndim != 2."""
+
+    def __init__(self, params, **options):
+        defaults = torch.optim.Muon([torch.zeros(1, 1)], **options).defaults   # valida as opcoes como o Muon
+        torch.optim.Optimizer.__init__(self, params, defaults)
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim < 2:
+                    raise ValueError(f"o Muon so trata matrizes; parametro com forma {tuple(p.shape)}")
+
+    def _init_group(self, group, params_with_grad, grads, muon_momentum_bufs):
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            state = self.state[p]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(p.grad, memory_format=torch.preserve_format)
+            # view, nunca reshape: a conta escreve no lugar, e uma copia perderia a atualizacao
+            for matrices, tensor in ((params_with_grad, p), (grads, p.grad), (muon_momentum_bufs, state["momentum_buffer"])):
+                matrices.extend(tensor.view(-1, *tensor.shape[-2:]).unbind(0))
+        return False                                   # has_complex
+
+
+def make_optimizers(model, lr: float, weight_decay: float) -> list[torch.optim.Optimizer]:
+    """Muon nas matrizes das camadas (os ModuleLinear) e AdamW no resto: o embedding (que tambem
+    e o unembedding), os vetores da cabeca hierarquica, os vieses e os ganhos das normas."""
+    hidden = [module.weight for module in model.modules() if isinstance(module, tree_lm.ModuleLinear)]
+    in_muon = {id(p) for p in hidden}
+    rest = [p for p in model.parameters() if id(p) not in in_muon]
+    muon = PerModuleMuon(hidden, lr=lr, weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw")
+    adamw = torch.optim.AdamW([{"params": [p for p in rest if p.ndim >= 2], "weight_decay": weight_decay},
+                               {"params": [p for p in rest if p.ndim < 2], "weight_decay": 0.0}],
+                              lr=lr, betas=(0.9, 0.95))
+    return [muon, adamw]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="train_smol_tree_full.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("-m", "--model", default=ft.DEFAULT_MODEL)
@@ -62,7 +110,9 @@ def main(argv=None):
     parser.add_argument("--out-dir", default="smol_tree_full_out")
     parser.add_argument("--max-docs", type=int, default=5000)
     parser.add_argument("--max-chars", type=int, default=4000)
-    parser.add_argument("--val-docs", type=int, default=100)
+    parser.add_argument("--val-docs", type=int, default=100,
+                        help="documentos de validacao, tirados do fim do corpus; 0 = memorizacao: treina em todos e "
+                             "avalia no proprio treino, em janelas espalhadas pelo corpus inteiro")
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--accum", type=int, default=1, help="micro-lotes por passo do otimizador")
@@ -86,7 +136,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
 
-    if args.steps < 0 or args.seq_len < 2 or args.batch < 1 or args.accum < 1 or args.val_docs < 1:
+    if args.steps < 0 or args.seq_len < 2 or args.batch < 1 or args.accum < 1 or args.val_docs < 0:
         ft.die("--steps, --seq-len, --batch, --accum e --val-docs invalidos", 2)
     if args.attention == "fa4" and args.dtype != "bf16":
         ft.die("--attention fa4 pede --dtype bf16 (o kernel so aceita float16/bfloat16)", 2)
@@ -100,17 +150,18 @@ def main(argv=None):
     torch.manual_seed(args.seed)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    base = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device).eval()
+    base = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
     vocab, n_layers = base.config.vocab_size, base.config.num_hidden_layers
 
     texts = ft.load_texts(args)
     if len(texts) <= args.val_docs:
         ft.die(f"poucos documentos ({len(texts)}) para --val-docs {args.val_docs}", 1)
-    train = torch.tensor(ft.tokenize(tokenizer, texts[:-args.val_docs]), dtype=torch.long)
-    val = torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
+    memorize = args.val_docs == 0
+    train = torch.tensor(ft.tokenize(tokenizer, texts if memorize else texts[:-args.val_docs]), dtype=torch.long)
+    val = train if memorize else torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
     if train.numel() <= args.seq_len + 1:
         ft.die("o corpus de treino e menor que uma janela", 1)
-    windows = ft.eval_windows(val, args.seq_len, args.batch, device)
+    windows = ft.eval_windows(val, args.seq_len, args.batch, device, spread=memorize)
     baseline = ft.evaluate(base, windows, flat=True)
 
     # a arvore vem so das frequencias do dataset (Huffman puro) e decide as camadas do modelo
@@ -147,8 +198,9 @@ def main(argv=None):
                       "mean_code_len_bits": round(mean_len, 3),
                       "emit_layers": model.schedule.emit, "emit": args.emit, "restrict": not args.no_restrict,
                       "params": params, "trainable_params": sum(p.numel() for p in model.trainable_parameters()),
+                      "muon_params": sum(m.weight.numel() for m in model.modules() if isinstance(m, tree_lm.ModuleLinear)),
                       "dtype": args.dtype, "attention": args.attention,
-                      "train_tokens": train.numel(), "val_tokens": val.numel(),
+                      "memorize": memorize, "train_tokens": train.numel(), "val_tokens": val.numel(),
                       "baseline_nll": round(baseline, 4), "baseline_ppl": round(math.exp(baseline), 3)}), flush=True)
 
     start = time.time()
@@ -162,36 +214,42 @@ def main(argv=None):
         print(json.dumps(record), flush=True)
 
     out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # a arvore vai para o disco antes do treino: um checkpoint.pt do meio do treino ja e avaliavel
+    (out_dir / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (out_dir / "codes.json").write_text(json.dumps({"model": args.model, "depth": spec.layers, "codes": codes}),
+                                        encoding="utf-8")
     checkpoint_path = out_dir / "checkpoint.pt"
     resuming = args.resume and checkpoint_path.exists()
     if not resuming:
         report(0)
-    decay = [p for p in model.parameters() if p.ndim >= 2]
-    no_decay = [p for p in model.parameters() if p.ndim < 2]
-    optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
-                                   {"params": no_decay, "weight_decay": 0.0}], lr=args.lr, betas=(0.9, 0.95))
+    optimizers = make_optimizers(model, args.lr, args.weight_decay)
     generator = torch.Generator().manual_seed(args.seed)
     first_step = 1
     if resuming:
         state = torch.load(checkpoint_path, map_location="cpu")
         model.load_state_dict(state["model"], strict=False)       # strict=False: buffers nao persistentes ficam de fora
-        optimizer.load_state_dict(state["optimizer"])
+        for optimizer, optimizer_state in zip(optimizers, state["optimizers"], strict=True):
+            optimizer.load_state_dict(optimizer_state)
         generator.set_state(state["generator"])
         first_step = state["step"] + 1
         model.to(device)
 
     def save_checkpoint(step: int) -> None:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        partial = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
         torch.save({"step": step, "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                    "optimizer": optimizer.state_dict(), "generator": generator.get_state()}, checkpoint_path)
+                    "optimizers": [optimizer.state_dict() for optimizer in optimizers],
+                    "generator": generator.get_state()}, partial)
+        partial.replace(checkpoint_path)       # atomico: um corte no meio da gravacao preserva o checkpoint anterior
 
     loss_value = None
     for step in range(first_step, args.steps + 1):
         progress = step / max(args.steps, 1)
         scale = min(1.0, step / max(args.warmup, 1)) * (args.min_lr_ratio + (1 - args.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
-        for group in optimizer.param_groups:
-            group["lr"] = args.lr * scale
-        optimizer.zero_grad()
+        for optimizer in optimizers:
+            for group in optimizer.param_groups:
+                group["lr"] = args.lr * scale
+            optimizer.zero_grad()
         loss_value = 0.0
         for _ in range(args.accum):
             tokens, targets = ft.sample_batch(train, args.batch, args.seq_len, generator, device)
@@ -199,7 +257,8 @@ def main(argv=None):
             loss.backward()
             loss_value += loss.item()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        for optimizer in optimizers:
+            optimizer.step()
         if step % args.eval_every == 0 or step == args.steps:
             report(step, loss_value)
         if (args.save_every and step % args.save_every == 0) or step == args.stop_at:
@@ -207,11 +266,7 @@ def main(argv=None):
         if step == args.stop_at:
             return 0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     torch.save({name: tensor.detach().cpu() for name, tensor in model.state_dict().items()}, out_dir / "model.pt")
-    (out_dir / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    (out_dir / "codes.json").write_text(json.dumps({"model": args.model, "depth": spec.layers, "codes": codes}),
-                                        encoding="utf-8")
     return 0
 
 
