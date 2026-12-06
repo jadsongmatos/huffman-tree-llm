@@ -204,8 +204,25 @@ spread=True)`), so `val_nll` becomes training NLL.
     the NLL kept falling across the seam: 0.1333 at step 4,296, then 0.1103 at 4,475.
   - The run dir keeps `model.pt` (7.5 GB), `treino.log`, and `checkpoint.pt` at step 7,160 (16 GB,
     with the optimizer state, to train further).
-  - **Not measured yet:** how many verses it reproduces verbatim. A mean NLL of 0.05 does not say.
-    Run `tools/memorizacao.py` on `model.pt`.
+  - **Verbatim recall depends on how much context precedes the verse.** Measured with
+    `tools/memorizacao.py` on `model.pt`, in 541 s on a shared H100. The output is the run dir's
+    `memorizacao.jsonl`.
+
+    | context before the verse | verses reproduced exactly |
+    | --- | --- |
+    | the true text, ≥ 512 tokens (teacher-forced, all 31,103 verses) | **99.41%** |
+    | only the previous verse and the reference (greedy, 50 sampled) | 78% (similarity 0.88) |
+    | only the reference, after an EOS (greedy, 50 sampled) | 2% (similarity 0.27) |
+
+    So the model stores the text as a continuation of long context, not as something it can look up
+    by reference. Given only "Atos 21:7", it writes a fluent verse, but the wrong one.
+    - With full context, the per-token NLL is **0.0051** (0.007 bits/token).
+    - 99.98% of tokens have p > 0.5, and 88.6% have p > 0.99.
+    - 39 of the 66 books are at 100% exact verses. The worst is 2 Tessalonicenses, at 95.7%.
+  - **`val_nll` overstates what is left to learn: 0.0498 against 0.0051.** The likely reason, not
+    verified: `val_nll` scores every position of its 64 windows, including the first tokens of each
+    window, which start mid-text with no context. `memorizacao.py` gives every token at least half
+    a window. At step 20, before any memorization, the two agreed (6.220 vs 6.198).
 - **`tools/memorizacao.py --out-dir <run> --text-file biblia.txt`** reads `model.pt`, or
   `checkpoint.pt` mid-run. It reports:
   - the per-token NLL of the whole corpus, in 1024 windows at a stride of 512;
