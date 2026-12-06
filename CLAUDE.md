@@ -16,15 +16,19 @@ This is its own git repo (nested inside `DLGDN2/`, but unrelated to the parent's
 are in Brazilian Portuguese. Code comments are mostly unaccented and the README is accented. Match
 that. Test names and test docstrings are in English.
 
-Only the dense-attention path has run on a GPU: 8-step runs of the real config (all-AdamW on
-2026-12-05, Muon on 2026-12-06) and of the `--emit end` control on the H100 (below). The flex and fa4 backends, their speedups, and the FA4
-kernel's numerical correctness are all unmeasured.
+Only the dense-attention path has run on a GPU, all of it on the H100 (below):
+- 8-step runs of the real config, all-AdamW on 2026-12-05 and Muon on 2026-12-06;
+- an 8-step run of the `--emit end` control;
+- a 20-epoch memorization run on the Bible, 2026-12-06.
+
+The flex and fa4 backends, their speedups, and the FA4 kernel's numerical correctness are all
+unmeasured.
 
 ## Commands
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                   # 451 pass, ~98s on CPU; the CuTe mask_mod test skips without cutlass
+pytest -q                                   # 453 pass, ~90s on CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
 pytest -q test_tree_attention.py            # one module
 pytest -q test_tree_lm.py -k incremental    # one test by name
 ```
@@ -146,12 +150,57 @@ and the base model scores 2.14 on the same 50 docs. 8 Muon steps bring it to 13.
 not depend on the optimizer. Not investigated: dropping 14 of 36 layers through `layer_map` and
 restricting attention both change `h` before the head ever sees it.
 
-**Speed:** the real config took **4.8–6.4 s/step**, and one eval pass (16 batches) took 17.6 s.
-The control took 0.15–0.23 s/step and 0.4 s for the same eval, although both run one module per
-token, so they do the same math. Not profiled. The prime suspect is `tree_lm.ModuleLinear` with 2
-modules: `chosen.any()` and boolean indexing force GPU→CPU syncs per module, per projection, per
-layer. That is the same failure the parent project documents under "GPU→CPU syncs are the
-expensive mistake here". Both runs were on GPUs shared with other jobs.
+**Speed — measure on a quiet GPU, or the number is the other jobs' load.** The first runs took
+4.8–6.4 s/step and 17.6 s per eval pass (16 batches) on a GPU other jobs held at 100%. On a nearly
+idle H100 (GPU 1 at ~5%, 2026-12-06), the same D = 22 Muon config, steps 2–11 of 12 (the A/B swapped
+`ModuleLinear.forward` in one process):
+
+| `ModuleLinear` path | s/step, mean (median) | eval pass | peak |
+| --- | --- | --- | --- |
+| boolean masks (reference, CPU/fp32 path) | 1.04 (1.34) | 2.6 s | 23.74 GiB |
+| `F.grouped_mm` (CUDA bf16 default) | **0.67 (0.72)** | 1.2 s | 23.74 GiB |
+
+So most of the old 4.8–6.4 s was the shared GPU, and the syncs cost about a third of a quiet step.
+The mask path syncs 7 times in forward and 5 in backward per 2-module call, counted with
+`torch.cuda.set_sync_debug_mode`: ~2,800 per step at D = 22 with `--grad-checkpoint` (the recompute
+repeats the forward). The parent project documents the same failure under "GPU→CPU syncs are the
+expensive mistake here". The NLL agrees to bf16 noise (13.2454 vs 13.2451 at step 0).
+
+### Memorizing the Bible (`--val-docs 0`)
+
+Can the D-layer tree model store a corpus verbatim? `--val-docs 0` trains on every document and
+evaluates on the training text itself, in windows spread over the whole corpus (`eval_windows(...,
+spread=True)`), so `val_nll` becomes training NLL.
+
+- **Corpus:** `tools/preparar_biblia.py -o $B/huffman_runs/biblia/biblia.txt` downloads the public
+  domain Bíblia Portuguesa Mundial from eBible.org. It keeps the 66 protestant-canon books, one
+  chapter per document and one verse per line as `Livro C:V texto`. That is 1,189 documents and
+  31,103 verses, 1,466,056 tokens, of which only 6,872 IDs are distinct.
+- **Train with `--max-chars 0 --max-docs 0`.** The default `--max-chars 4000` cuts every long
+  chapter and silently drops 15% of the text (1.24M of the 1.47M tokens survive). The model would
+  then be scored on text it never saw. `memorizacao.py` checks the saved tree's counts against the
+  corpus and reports `corpus_do_treino`.
+- **Tree:** built from the Bible's own counts (no `--tree`). D = 21, at 9.49 bits per token, against
+  10.47 with the FineWeb tree. The model has 3.728B params, 3.203B of them on Muon.
+- **Baseline: SmolLM3-3B-Base already scores NLL 0.7387 (ppl 2.09) on this text**, probably because
+  the Bible is in its pre-training data. That is the bar, not the uniform 11.76.
+- **Run** `$B/huffman_runs/biblia_d21_s1024/`:
+  - `retomar.sh` is idempotent: it resumes from `checkpoint.pt`. After a container restart, run
+    `GPU=<n> setsid nohup ./retomar.sh >> treino.log 2>&1 < /dev/null &`.
+  - Recipe: 4×1024 tokens per step, 20 epochs = 7,160 steps, the default lr 1e-3, an eval every
+    179 steps and a checkpoint every 716.
+  - Speed: **1.05 s/step**, so one epoch takes ~6 min, at a 22.87 GiB peak.
+  - NLL went 13.61 → 9.20 → 6.22 at steps 0/10/20.
+- **`tools/memorizacao.py --out-dir <run> --text-file biblia.txt`** reads `model.pt`, or
+  `checkpoint.pt` mid-run. It reports:
+  - the per-token NLL of the whole corpus, in 1024 windows at a stride of 512;
+  - the fraction of tokens and of whole verses with every token at p > 0.5, which greedy decoding
+    reproduces exactly;
+  - greedy generation of sampled verses from two prompts: the previous verse plus the reference, or
+    the reference alone after an EOS.
+
+  It took 140 s on the H100. The NLL it measures agreed with the run's `val_nll` at step 20
+  (6.198 vs 6.220).
 
 ### Other traps
 
@@ -175,6 +224,10 @@ Dependency chain: `adaptive_huffman` → `adaptive_dataset` → `token_partition
   - `child`, `node_token` and `router_row` are indexed by node; `router_row` is -1 on leaves.
 
   Every model registers these as non-persistent buffers.
+- **`tree_lm.ModuleLinear`** on CUDA in bf16 sorts the tokens by module and runs one
+  `F.grouped_mm`, with the group ends counted on the GPU, so no size crosses to the host. The
+  boolean-mask loop is the reference and the CPU/fp32 path. A CUDA-only test compares outputs and
+  grads with an fp32 reference, including a module that receives no tokens (its grad must be 0).
 - **`tree_lm.TreeLM`** is the unoptimized reference that pins down the semantics: a learned sink,
   dense masks, and an incremental `step`/KV cache path. Tests check that the parallel path and the
   incremental path agree.
@@ -260,6 +313,9 @@ over both:
   `--lr` and `--weight-decay` mean the same thing for both optimizers. It is also symmetric in
   `(A, B)`. The default `"original"` scales by `sqrt(max(1, A/B))`, and on `ModuleLinear`'s
   `(in, out)` layout, the transpose of `nn.Linear`'s, that ratio would come out inverted.
+- **Checkpoints are written to `checkpoint.pt.tmp` and renamed**, so a kill mid-write keeps the
+  previous one (D = 21: 16 GB, ~20 s to the volume). `tree.json` and `codes.json` are written
+  before step 1, so a mid-run `checkpoint.pt` can already be evaluated.
 - **Checkpoints now hold `"optimizers"`**, a list with Muon's state first and then AdamW's.
   Checkpoints from before Muon (`"optimizer"`) do not resume.
 

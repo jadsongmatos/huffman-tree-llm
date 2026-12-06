@@ -102,6 +102,8 @@ def test_resume_continues_exactly_where_it_stopped(tiny_setup, tmp_path, capsys)
     run(model_dir, corpus, tmp_path / "split", "--steps", "6", "--eval-every", "3", "--stop-at", "3")
     first = records(capsys)
     assert (tmp_path / "split" / "checkpoint.pt").exists() and not (tmp_path / "split" / "model.pt").exists()
+    assert (tmp_path / "split" / "tree.json").exists()        # o checkpoint do meio do treino ja e avaliavel
+    assert not list((tmp_path / "split").glob("*.tmp"))        # a gravacao atomica nao deixa restos
     assert [r["step"] for r in first[1:]] == [0, 3]
 
     run(model_dir, corpus, tmp_path / "split", "--steps", "6", "--eval-every", "3", "--resume")
@@ -223,3 +225,28 @@ def test_muon_and_adamw_train_the_model_and_separate_the_modules():
     # primeira camada com dois modulos (comecam como copias): os dois recebem tokens neste lote
     layer = next(layer for layer in model.layers if layer.q.weight.shape[0] == 2)
     assert not torch.equal(layer.q.weight[0], layer.q.weight[1])
+
+
+def test_val_docs_zero_trains_on_everything_and_evaluates_on_the_training_text(tiny_setup, tmp_path, capsys):
+    model_dir, corpus = tiny_setup
+    run(model_dir, corpus, tmp_path / "held_out")
+    held_out = records(capsys)[0]
+    run(model_dir, corpus, tmp_path / "memorize", "--val-docs", "0")
+    header, *evaluations = records(capsys)
+
+    assert header["memorize"] is True and held_out["memorize"] is False
+    assert header["val_tokens"] == header["train_tokens"] == held_out["train_tokens"] + held_out["val_tokens"]
+    assert len(evaluations) == 3 and all(math.isfinite(e["val_nll"]) for e in evaluations)
+
+
+def test_spread_eval_windows_cover_the_whole_stream():
+    import finetune_smol_tree as ft
+
+    stream = torch.arange(1001)
+    first = ft.eval_windows(stream, 10, 4, "cpu", max_windows=8)
+    spread = ft.eval_windows(stream, 10, 4, "cpu", max_windows=8, spread=True)
+    starts = [int(row[0]) for tokens, _ in spread for row in tokens]
+
+    assert [int(row[0]) for tokens, _ in first for row in tokens] == list(range(0, 80, 10))
+    assert starts == [0, 120, 250, 370, 500, 620, 750, 870]          # 100 janelas, 8 igualmente espacadas
+    assert all(torch.equal(targets, tokens + 1) for tokens, targets in spread)

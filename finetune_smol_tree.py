@@ -85,11 +85,14 @@ def sample_batch(stream: torch.Tensor, batch: int, seq_len: int, generator, devi
     return window[:, :-1].to(device), window[:, 1:].to(device)
 
 
-def eval_windows(stream: torch.Tensor, seq_len: int, batch: int, device, max_windows: int = 64):
-    count = min((stream.numel() - 1) // seq_len, max_windows)
+def eval_windows(stream: torch.Tensor, seq_len: int, batch: int, device, max_windows: int = 64, spread: bool = False):
+    """Janelas consecutivas do inicio do fluxo; com `spread`, igualmente espacadas pelo fluxo todo."""
+    available = (stream.numel() - 1) // seq_len
+    count = min(available, max_windows)
     if count < 1:
         die("o conjunto de validacao e menor que uma janela; aumente --val-docs ou reduza --seq-len")
-    rows = torch.stack([stream[i * seq_len:i * seq_len + seq_len + 1] for i in range(count)])
+    chosen = [i * available // count for i in range(count)] if spread else range(count)
+    rows = torch.stack([stream[i * seq_len:i * seq_len + seq_len + 1] for i in chosen])
     return [(rows[i:i + batch, :-1].to(device), rows[i:i + batch, 1:].to(device))
             for i in range(0, count, batch)]
 

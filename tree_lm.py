@@ -114,7 +114,13 @@ class RMSNorm(nn.Module):
 
 
 class ModuleLinear(nn.Module):
-    """Linear com `modules` conjuntos de pesos; cada token usa so o indicado por `bits`."""
+    """Linear com `modules` conjuntos de pesos; cada token usa so o indicado por `bits`.
+
+    Na GPU em bfloat16 os tokens sao ordenados por modulo e uma so F.grouped_mm faz a conta de
+    todos, sem sincronizar com a CPU. O caminho com mascaras booleanas e a referencia (e o da
+    CPU): cada `.any()` e cada indexacao booleana sincroniza, 7 vezes no forward e 5 no backward
+    por chamada com 2 modulos, ~2.800 por passo do SmolTreeFull D = 22 com --grad-checkpoint.
+    Medido numa H100 quase ociosa (4x256, bf16): 1,04 -> 0,67 s/passo."""
 
     def __init__(self, modules: int, d_in: int, d_out: int):
         super().__init__()
@@ -123,12 +129,23 @@ class ModuleLinear(nn.Module):
     def forward(self, x, bits):
         if self.weight.shape[0] == 1:
             return x @ self.weight[0]
+        if x.is_cuda and x.dtype == self.weight.dtype == torch.bfloat16:
+            return self._grouped(x, bits)
         out = x.new_zeros(*x.shape[:-1], self.weight.shape[2])
         for module in range(self.weight.shape[0]):
             chosen = bits == module
             if chosen.any():
                 out[chosen] = x[chosen] @ self.weight[module]
         return out
+
+    def _grouped(self, x, bits):
+        flat, bits = x.reshape(-1, x.shape[-1]), bits.reshape(-1)
+        order = torch.argsort(bits, stable=True)                        # tokens do modulo 0 primeiro
+        inverse = torch.empty_like(order).scatter_(0, order, torch.arange(order.numel(), device=order.device))
+        # fim de cada grupo, contado na GPU: nenhum tamanho passa pela CPU
+        ends = torch.stack([(bits == module).sum() for module in range(self.weight.shape[0])]).cumsum(0).to(torch.int32)
+        out = F.grouped_mm(flat.index_select(0, order), self.weight, offs=ends)
+        return out.index_select(0, inverse).view(*x.shape[:-1], self.weight.shape[2])
 
 
 class TreeLayer(nn.Module):

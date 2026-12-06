@@ -110,7 +110,9 @@ def main(argv=None):
     parser.add_argument("--out-dir", default="smol_tree_full_out")
     parser.add_argument("--max-docs", type=int, default=5000)
     parser.add_argument("--max-chars", type=int, default=4000)
-    parser.add_argument("--val-docs", type=int, default=100)
+    parser.add_argument("--val-docs", type=int, default=100,
+                        help="documentos de validacao, tirados do fim do corpus; 0 = memorizacao: treina em todos e "
+                             "avalia no proprio treino, em janelas espalhadas pelo corpus inteiro")
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--accum", type=int, default=1, help="micro-lotes por passo do otimizador")
@@ -134,7 +136,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
 
-    if args.steps < 0 or args.seq_len < 2 or args.batch < 1 or args.accum < 1 or args.val_docs < 1:
+    if args.steps < 0 or args.seq_len < 2 or args.batch < 1 or args.accum < 1 or args.val_docs < 0:
         ft.die("--steps, --seq-len, --batch, --accum e --val-docs invalidos", 2)
     if args.attention == "fa4" and args.dtype != "bf16":
         ft.die("--attention fa4 pede --dtype bf16 (o kernel so aceita float16/bfloat16)", 2)
@@ -154,11 +156,12 @@ def main(argv=None):
     texts = ft.load_texts(args)
     if len(texts) <= args.val_docs:
         ft.die(f"poucos documentos ({len(texts)}) para --val-docs {args.val_docs}", 1)
-    train = torch.tensor(ft.tokenize(tokenizer, texts[:-args.val_docs]), dtype=torch.long)
-    val = torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
+    memorize = args.val_docs == 0
+    train = torch.tensor(ft.tokenize(tokenizer, texts if memorize else texts[:-args.val_docs]), dtype=torch.long)
+    val = train if memorize else torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
     if train.numel() <= args.seq_len + 1:
         ft.die("o corpus de treino e menor que uma janela", 1)
-    windows = ft.eval_windows(val, args.seq_len, args.batch, device)
+    windows = ft.eval_windows(val, args.seq_len, args.batch, device, spread=memorize)
     baseline = ft.evaluate(base, windows, flat=True)
 
     # a arvore vem so das frequencias do dataset (Huffman puro) e decide as camadas do modelo
@@ -197,7 +200,7 @@ def main(argv=None):
                       "params": params, "trainable_params": sum(p.numel() for p in model.trainable_parameters()),
                       "muon_params": sum(m.weight.numel() for m in model.modules() if isinstance(m, tree_lm.ModuleLinear)),
                       "dtype": args.dtype, "attention": args.attention,
-                      "train_tokens": train.numel(), "val_tokens": val.numel(),
+                      "memorize": memorize, "train_tokens": train.numel(), "val_tokens": val.numel(),
                       "baseline_nll": round(baseline, 4), "baseline_ppl": round(math.exp(baseline), 3)}), flush=True)
 
     start = time.time()
@@ -211,6 +214,11 @@ def main(argv=None):
         print(json.dumps(record), flush=True)
 
     out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # a arvore vai para o disco antes do treino: um checkpoint.pt do meio do treino ja e avaliavel
+    (out_dir / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (out_dir / "codes.json").write_text(json.dumps({"model": args.model, "depth": spec.layers, "codes": codes}),
+                                        encoding="utf-8")
     checkpoint_path = out_dir / "checkpoint.pt"
     resuming = args.resume and checkpoint_path.exists()
     if not resuming:
@@ -228,10 +236,11 @@ def main(argv=None):
         model.to(device)
 
     def save_checkpoint(step: int) -> None:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        partial = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
         torch.save({"step": step, "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
                     "optimizers": [optimizer.state_dict() for optimizer in optimizers],
-                    "generator": generator.get_state()}, checkpoint_path)
+                    "generator": generator.get_state()}, partial)
+        partial.replace(checkpoint_path)       # atomico: um corte no meio da gravacao preserva o checkpoint anterior
 
     loss_value = None
     for step in range(first_step, args.steps + 1):
@@ -257,11 +266,7 @@ def main(argv=None):
         if step == args.stop_at:
             return 0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     torch.save({name: tensor.detach().cpu() for name, tensor in model.state_dict().items()}, out_dir / "model.pt")
-    (out_dir / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    (out_dir / "codes.json").write_text(json.dumps({"model": args.model, "depth": spec.layers, "codes": codes}),
-                                        encoding="utf-8")
     return 0
 
 
