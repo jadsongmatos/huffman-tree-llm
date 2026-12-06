@@ -28,7 +28,7 @@ unmeasured.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                   # 453 pass, ~90s on CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
+pytest -q                                   # 467 pass, ~90s on an idle CPU (5 min with the box loaded); 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
 pytest -q test_tree_attention.py            # one module
 pytest -q test_tree_lm.py -k incremental    # one test by name
 ```
@@ -189,8 +189,23 @@ spread=True)`), so `val_nll` becomes training NLL.
     `GPU=<n> setsid nohup ./retomar.sh >> treino.log 2>&1 < /dev/null &`.
   - Recipe: 4×1024 tokens per step, 20 epochs = 7,160 steps, the default lr 1e-3, an eval every
     179 steps and a checkpoint every 716.
-  - Speed: **1.05 s/step**, so one epoch takes ~6 min, at a 22.87 GiB peak.
+  - Speed: **1.05 s/step** on a GPU shared with other jobs, so one epoch takes ~6 min, at a
+    22.87 GiB peak. On an H100 that was idle at launch, the resumed part ran 2,864 steps in 33 min:
+    **~0.7 s/step**, evals and checkpoints included.
   - NLL went 13.61 → 9.20 → 6.22 at steps 0/10/20.
+  - **Finished on 2026-12-06 at val NLL 0.0498 (ppl 1.051) after 20 epochs**, ~15× below the base's
+    0.7387. It passed the base at epoch 6, and the curve flattens at the end:
+
+    | epoch | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 |
+    | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+    | val NLL | 1.760 | 1.063 | 0.712 | 0.433 | 0.257 | 0.133 | 0.082 | 0.063 | 0.052 | 0.050 |
+
+  - A container restart killed it at step 4,296. `retomar.sh` resumed it from that checkpoint, and
+    the NLL kept falling across the seam: 0.1333 at step 4,296, then 0.1103 at 4,475.
+  - The run dir keeps `model.pt` (7.5 GB), `treino.log`, and `checkpoint.pt` at step 7,160 (16 GB,
+    with the optimizer state, to train further).
+  - **Not measured yet:** how many verses it reproduces verbatim. A mean NLL of 0.05 does not say.
+    Run `tools/memorizacao.py` on `model.pt`.
 - **`tools/memorizacao.py --out-dir <run> --text-file biblia.txt`** reads `model.pt`, or
   `checkpoint.pt` mid-run. It reports:
   - the per-token NLL of the whole corpus, in 1024 windows at a stride of 512;
