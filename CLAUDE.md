@@ -28,13 +28,15 @@ unmeasured.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                   # 471 pass, ~90s on an idle CPU (5 min with the box loaded); 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
+pytest -q                                   # 471 pass, ~90s on an idle CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
 pytest -q test_tree_attention.py            # one module
 pytest -q test_tree_lm.py -k incremental    # one test by name
 ```
 
-On the H100 box, use the project venv and hide the GPUs so the suite stays off the shared cards:
-`CUDA_VISIBLE_DEVICES="" .venv/bin/python -m pytest -q`.
+On the H100 box, use the project venv, hide the GPUs so the suite stays off the shared cards, and cap
+the threads: `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=16 .venv/bin/python -m pytest -q`. With the box
+loaded by other jobs, the capped run took 132 s. Uncapped, one run took 301 s and another passed 20 min
+without finishing.
 
 The tests are fully offline. They build tiny `SmolLM3Config`s and local tokenizers in `tmp_path`,
 and they never download anything. About 42s of the run is the Zipf simulation in `test_tools.py`.
