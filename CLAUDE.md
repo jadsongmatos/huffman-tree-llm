@@ -28,7 +28,7 @@ unmeasured.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                   # 467 pass, ~90s on an idle CPU (5 min with the box loaded); 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
+pytest -q                                   # 471 pass, ~90s on an idle CPU (5 min with the box loaded); 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
 pytest -q test_tree_attention.py            # one module
 pytest -q test_tree_lm.py -k incremental    # one test by name
 ```
@@ -223,6 +223,28 @@ spread=True)`), so `val_nll` becomes training NLL.
     verified: `val_nll` scores every position of its 64 windows, including the first tokens of each
     window, which start mid-text with no context. `memorizacao.py` gives every token at least half
     a window. At step 20, before any memorization, the two agreed (6.220 vs 6.198).
+- **Index run** `$B/huffman_runs/biblia_indice20_d21_s1024/`, started 2026-12-11. The question: can the
+  model look a verse up by its reference when training also shows the verses out of order?
+  - **Corpus:** `tools/preparar_biblia.py -o $B/huffman_runs/biblia/biblia_indice20.txt --indice 20`.
+    - Each of the 20 copies is the 1,189 chapters in order, then every verse as its own document,
+      shuffled.
+    - Each copy has its own order. With one fixed order, the model could memorize the index as a
+      sequence and predict each verse from the one before it, not from its reference.
+    - 59,212,880 tokens. Per copy, 1,466,056 are the chapters and 1,494,588 the index.
+  - **Pass `--tree` with the plain run's `tree.json`.**
+    - Built from this corpus instead, the tree gets D = 26. The tokens that occur weigh 20× more
+      against the ~121k IDs that never occur, which enter at weight 1.
+    - The model would then have 26 layers instead of 21, so the comparison would no longer isolate
+      the index. On a shared GPU it ran at 1.48 s/step.
+    - With `--tree`, the model is the same as in `biblia_d21_s1024`, and only the data differs.
+  - **Recipe:** the same as `biblia_d21_s1024`, with 14,457 steps. That is 20 passes over the chapters,
+    as before, and 20 over the index. An eval runs every 400 steps and a checkpoint every 800.
+  - **Evaluate** with `memorizacao.py --text-file biblia.txt` and compare with the table above. The
+    "only the reference" row is the one the index targets. `corpus_do_treino` reads true, because
+    the tree's counts are those of the plain Bible.
+  - **Four verses have no text in this translation:** Lucas 17:36, Atos 8:37, 15:34 and 24:7. Their
+    chapter line ends in a space, which `load_texts` strips from the index document, so compare
+    index documents with chapter lines through `rstrip()`.
 - **`tools/memorizacao.py --out-dir <run> --text-file biblia.txt`** reads `model.pt`, or
   `checkpoint.pt` mid-run. It reports:
   - the per-token NLL of the whole corpus, in 1024 windows at a stride of 512;

@@ -13,10 +13,16 @@ Os deuterocanonicos e apocrifos que o arquivo tambem traz ficam de fora. A limpe
 tira as cercas de markdown que vazaram no fim de alguns salmos e o espaco antes da pontuacao
 deixado pelas notas removidas.
 
-Uso: python tools/preparar_biblia.py -o biblia.txt [--cache DIR]
+Com --indice N, cada versiculo tambem vira um documento proprio, fora da ordem do texto: um indice
+que so se prediz pela referencia. Um indice numa ordem fixa seria decorado como sequencia (cada
+versiculo sairia do anterior, e nao da referencia), entao o par (capitulos na ordem, indice
+embaralhado) se repete N vezes, cada indice na sua ordem.
+
+Uso: python tools/preparar_biblia.py -o biblia.txt [--cache DIR] [--indice N [--semente S]]
 """
 import argparse
 import io
+import random
 import re
 import sys
 import urllib.error
@@ -82,11 +88,36 @@ def capitulos(vpl: str, nomes: dict[str, str]) -> list[tuple[str, str]]:
             for (codigo, _), versos in sorted(por_capitulo.items(), key=lambda kv: (ordem[kv[0][0]], kv[0][1]))]
 
 
+def documentos_com_indice(capitulos: list[str], copias: int, semente: int) -> list[str]:
+    """`copias` vezes: os capitulos na ordem e depois cada versiculo como documento proprio, numa
+    ordem embaralhada diferente a cada copia. 0 = so os capitulos, sem indice."""
+    if copias == 0:
+        return list(capitulos)
+    versiculos = [linha for capitulo in capitulos for linha in capitulo.split("\n")]
+    sorteio, documentos = random.Random(semente), []
+    for _ in range(copias):
+        indice = versiculos[:]
+        sorteio.shuffle(indice)
+        documentos += capitulos + indice
+    return documentos
+
+
+def gravar(documentos: list[str], saida: Path) -> None:
+    """Formato de --text-file: documentos separados por linha em branco."""
+    saida.parent.mkdir(parents=True, exist_ok=True)
+    saida.write_text("\n\n".join(documentos) + "\n", encoding="utf-8")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="preparar_biblia.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("-o", "--output", required=True, help="arquivo de saida (formato de --text-file)")
     parser.add_argument("--cache", default=None, help="pasta para os zips baixados (padrao: a da saida)")
+    parser.add_argument("--indice", type=int, default=0,
+                        help="copias do par (capitulos, versiculos embaralhados um por documento); 0 = sem indice")
+    parser.add_argument("--semente", type=int, default=0, help="semente do embaralhamento do indice")
     args = parser.parse_args(argv)
+    if args.indice < 0:
+        parser.error("--indice nao pode ser negativo")
 
     saida = Path(args.output)
     cache = Path(args.cache) if args.cache else saida.parent
@@ -94,10 +125,11 @@ def main(argv=None) -> int:
     nomes = nomes_dos_livros(baixar("porbrbsl_usfm.zip", cache))
     lista = capitulos(vpl, nomes)
     versiculos = sum(texto.count("\n") + 1 for _, texto in lista)
-    saida.parent.mkdir(parents=True, exist_ok=True)
-    saida.write_text("\n\n".join(texto for _, texto in lista) + "\n", encoding="utf-8")
+    documentos = documentos_com_indice([texto for _, texto in lista], args.indice, args.semente)
+    gravar(documentos, saida)
     print(f"{len({codigo for codigo, _ in lista})} livros, {len(lista)} capitulos, {versiculos} versiculos, "
-          f"{saida.stat().st_size} bytes -> {saida}", file=sys.stderr)
+          f"{args.indice} copias do indice, {len(documentos)} documentos, {saida.stat().st_size} bytes -> {saida}",
+          file=sys.stderr)
     return 0
 
 
