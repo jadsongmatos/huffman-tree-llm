@@ -28,7 +28,7 @@ unmeasured.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                   # 471 pass, ~90s on an idle CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
+pytest -q                                   # 475 pass, ~90s on an idle CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
 pytest -q test_tree_attention.py            # one module
 pytest -q test_tree_lm.py -k incremental    # one test by name
 ```
@@ -53,6 +53,47 @@ python attention_matrix.py -o figuras/matriz_atencao_completa.png      # regener
 
 `count_shards.py` builds the same tree from pre-tokenized raw shards (OLMo-core format, local or
 HTTP). It can resume with `--state` and loads neither torch nor the tokenizer to count.
+
+`tokenizar_shards.py` produces such shards from a Hub parquet dataset. The default is FineWeb2-HQ
+`por_Latn`.
+- Each parquet becomes `<name>.u32` (raw uint32 IDs) and `<name>.docs.npy` (document starts).
+- The ID stream is the training stream (`ft.tokenize`): every document ends with EOS. On real data,
+  1,000 documents at the start of a shard and 138 at its end matched `ft.tokenize` exactly.
+- It reads only the `text` column. In FineWeb2-HQ, `embeddings` is about 3/4 of each parquet's bytes.
+- It resumes where it stopped.
+- **Measured on all of FineWeb2-HQ `por_Latn` (2026-12-11):**
+  - 224 parquets gave 18,135,468 documents and 15,170,012,253 tokens.
+  - With `-j 32` on the loaded box it took 43 min. Each parquet took a median 234 s, ~295k tokens/s
+    per process. One process alone did ~425k.
+  - The shards take 57 GiB, or 35 GiB on disk, since the volume compresses them.
+  - Documents average 836 tokens, with a median of 370, a p99 of 7,052 and a max of 201,022. Most
+    tokens sit in long documents. Only 33% of tokens are in documents that fit whole in a
+    1,024-token window, 55% for 2,048 and 72.5% for 4,096.
+
+```bash
+python tokenizar_shards.py -o $B/huffman_runs/fineweb2hq_por_smollm3 -j 32
+ls $B/huffman_runs/fineweb2hq_por_smollm3/*.u32 | grep -v 000_00223 > lista     # the last parquet is held out
+python count_shards.py -V 128256 -d uint32 -j 32 --list lista --state contagem.npz -o tree.json
+```
+
+**D grows with the corpus, as about log2 of the tokens counted:**
+
+| corpus | tokens | D |
+| --- | --- | --- |
+| the Bible | 1.47M | 21 |
+| 5,000 FineWeb2-HQ docs | 2.78M | 22 |
+| the Bible ×20 | 59.2M | 26 |
+| two FineWeb2-HQ parquets | 171M | 27 |
+| **223 of the 224 FineWeb2-HQ `por_Latn` parquets** | **15.11B** | **34** |
+
+- Each extra level is one more layer of 2 modules, ~156M params.
+- On the full corpus, the mean code is 10.728 bits (entropy 10.703).
+- 7,209 IDs never occur. Here, and on the two parquets (47,919), they add no depth, because tokens
+  seen only once are already as light as they are.
+- **The full-corpus tree is `$B/huffman_runs/tree_fineweb2hq_por_smollm3.json`** (2026-12-14).
+  `000_00223` (56.2M tokens) is held out of the count for validation.
+- At D = 34, `SmolTreeFull` has 5.234B params on Muon, (2D − 1) modules × 78.12M, and ~5.76B in
+  all. Per token it runs one module per layer, 2.66B, against the 2.81B of SmolLM3's 36 layers.
 
 Verification tooling in `tools/` (run from the repo root; outputs are checked into
 `tools/resultados/` and `tools/mutacao/resultados/`):
@@ -167,6 +208,36 @@ The mask path syncs 7 times in forward and 5 in backward per 2-module call, coun
 `torch.cuda.set_sync_debug_mode`: ~2,800 per step at D = 22 with `--grad-checkpoint` (the recompute
 repeats the forward). The parent project documents the same failure under "GPU→CPU syncs are the
 expensive mistake here". The NLL agrees to bf16 noise (13.2454 vs 13.2451 at step 0).
+
+### D = 34, the full-corpus tree: memory and speed (2026-12-14)
+
+Probe script: `$B/huffman_runs/sonda_d34/sonda_d34.py`, kept outside the repo. Its output is
+`sonda.jsonl` next to it.
+- It builds the model the way training does: `from_base` + `init_head`, Muon + AdamW,
+  `--grad-checkpoint`, dense attention, bf16.
+- It times forward+backward of one micro-batch apart from the optimizer step, on real tokens of the
+  held-out `000_00223`.
+- It ran on GPU 3, which another job held at ~50%, so these are shared-GPU numbers. Steps 4–11 of
+  11, medians:
+
+| micro-batch | fwd+bwd | optimizers | s/step | tokens/s | peak |
+| --- | --- | --- | --- | --- | --- |
+| 4×1024 | 0.74 s | 0.57 s | 1.32 | 3,113 | 34.25 GiB |
+| 8×1024 | 1.50 s | 0.64 s | 2.14 | 3,823 | 35.27 GiB |
+| 16×1024 | 2.80 s | 0.64 s | 3.44 | 4,757 | 47.13 GiB |
+| 4×4096 | 4.35 s | 0.59 s | 4.93 | 3,322 | 60.77 GiB |
+| 32×1024, 8×4096 | out of memory at ~68 GiB, all the GPU had free | | | | |
+
+- **Forward+backward is linear in tokens, ~5.5k tokens/s at every batch.** A bigger batch does not
+  speed it up. Only the optimizer step, ~0.6 s and fixed per step, gets diluted by more tokens per
+  step, e.g. with `--accum`. At 8×1024 with `--accum 32`, the step is 262,144 tokens in ~48.7 s:
+  ~5.4k tokens/s.
+- **Dense attention makes 4096-token windows cost 55% more per token than 1024** (4.35 s against
+  2.80 s for the same 16,384 tokens), and 13.6 GiB more.
+- About 33 GiB of the peak is the state: bf16 weights and grads (4 B/param), Muon's buffer (2 B per
+  Muon param) and AdamW's two buffers.
+- **Step 0:** the D = 34 model scores NLL **12.59** on 64 spread 1024-token windows of `000_00223`.
+  That is still above the uniform 11.76. SmolLM3-3B-Base scores **2.0118** on the same windows.
 
 ### Memorizing the Bible (`--val-docs 0`)
 

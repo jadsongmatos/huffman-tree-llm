@@ -21,6 +21,7 @@ Figura gerada com `python attention_matrix.py -o figuras/matriz_atencao_completa
 |---|---|
 | `build_tree.py` | Percorre o corpus com o tokenizador, conta as ocorrências de cada ID e grava a árvore de Huffman (JSON). Passo independente de modelo e de treino; ID sem ocorrência entra com peso 1. |
 | `count_shards.py` | Mesma árvore a partir de shards já tokenizados (arrays crus de IDs, formato OLMo-core), locais ou por http(s) em streaming, em paralelo e retomável (`--state`). Não carrega o tokenizador nem o torch para contar. |
+| `tokenizar_shards.py` | Tokeniza os parquets de um dataset do Hub (padrão: o português do FineWeb2-HQ) nesses shards crus, em `uint32`, com o início de cada documento ao lado. O fluxo de IDs é o mesmo do treino, com o EOS no fim de cada documento. Lê só a coluna `text`, roda em paralelo e retoma de onde parou. |
 | `tree_lm.py` | Referência não otimizada em PyTorch: cada camada é um nível da árvore. Fixa a semântica e permite testar as invariantes. |
 | `smol_tree.py` | O desenho sobre o SmolLM3: `SmolTree` (base congelada + dois LoRA por projeção) e `SmolTreeFull` (modelo nativo treinável, dois módulos reais por camada, sem LoRA). |
 | `train_smol_tree_full.py` | Treino completo (todos os pesos, sem LoRA) do `SmolTreeFull`: a árvore define D e o modelo é derivado dela. `--attention dense\|flex\|fa4` escolhe quem calcula a atenção. Otimizador: Muon do PyTorch nas matrizes das camadas, com cada um dos dois módulos ortogonalizado como matriz própria, e AdamW no embedding, na cabeça hierárquica e nos vetores. |
