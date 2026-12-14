@@ -244,6 +244,26 @@ spread=True)`), so `val_nll` becomes training NLL.
   - **Evaluate** with `memorizacao.py --text-file biblia.txt` and compare with the table above. The
     "only the reference" row is the one the index targets. `corpus_do_treino` reads true, because
     the tree's counts are those of the plain Bible.
+  - **Finished on 2026-12-11 at val NLL 0.1433 after the 14,457 steps.** That is above the plain
+    run's 0.0498, but the two are not comparable: here the val windows also cover the shuffled index,
+    where the next verse cannot be predicted.
+  - **The index works: from the reference alone, 92% of verses come out exact, against 2%.**
+    `memorizacao.py` with its default seed samples the same 50 verses for both runs:
+
+    | context before the verse | plain run | with the index |
+    | --- | --- | --- |
+    | only the reference, after an EOS (greedy, 50 sampled) | 2% (similarity 0.27) | **92%** (0.96) |
+    | only the previous verse and the reference (greedy, 50 sampled) | 78% (0.88) | **100%** (1.00) |
+    | the true text, ≥ 512 tokens (teacher-forced, all 31,103 verses) | **99.41%** | 98.0% |
+    | per-token NLL on that full-context pass | 0.0051 | **0.0036** |
+    | tokens at p > 0.99 / p > 0.5 | 88.6% / 99.98% | 94.8% / 99.96% |
+
+  - **Long-context recall got slightly worse while the per-token NLL improved.** More tokens are
+    near-certain, but a few more fall below p = 0.5, and one such token spoils the verse. Books at
+    100% exact verses went from 39 to 11, and the worst is now 1 Coríntios, at 92.9%. Not
+    investigated.
+  - `memorizacao.jsonl` keeps only the first 3 generation examples of each prompt, so the 4 failed
+    reference-only verses cannot be read back from it.
   - **Four verses have no text in this translation:** Lucas 17:36, Atos 8:37, 15:34 and 24:7. Their
     chapter line ends in a space, which `load_texts` strips from the index document, so compare
     index documents with chapter lines through `rstrip()`.
