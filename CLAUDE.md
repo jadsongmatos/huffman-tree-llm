@@ -28,7 +28,7 @@ unmeasured.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                   # 475 pass, ~90s on an idle CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
+pytest -q                                   # 486 pass, ~90s on an idle CPU; 3 grouped_mm tests skip without CUDA, the CuTe one without cutlass
 pytest -q test_tree_attention.py            # one module
 pytest -q test_tree_lm.py -k incremental    # one test by name
 ```
@@ -94,6 +94,46 @@ python count_shards.py -V 128256 -d uint32 -j 32 --list lista --state contagem.n
   `000_00223` (56.2M tokens) is held out of the count for validation.
 - At D = 34, `SmolTreeFull` has 5.234B params on Muon, (2D − 1) modules × 78.12M, and ~5.76B in
   all. Per token it runs one module per layer, 2.66B, against the 2.81B of SmolLM3's 36 layers.
+
+**Training on the shards (`--shards`, `dados_shards.py`).** The text path would tokenize the corpus
+at every start (~10 h for 15B tokens) and keep it in RAM as int64 (121 GB). `--shards` takes the
+same list that `count_shards.py` counted for the tree, and memmaps the `.u32` files.
+
+```bash
+python train_smol_tree_full.py --shards lista --val-shard $B/huffman_runs/fineweb2hq_por_smollm3/000_00223.u32 \
+    --tree $B/huffman_runs/tree_fineweb2hq_por_smollm3.json --dtype bf16 --grad-checkpoint \
+    --seq-len 1024 --batch 8 --accum 32 --schedule wsd --save-every 100 --snapshot-every 4000 --out-dir $B/huffman_runs/<run>
+```
+
+- **Windows are drawn without replacement.** A shard of n tokens has `(n - 1) // L` windows of
+  `L + 1` tokens, window k starting at `k·L`, so neighbouring windows' targets touch without repeating
+  or skipping a token.
+  - An epoch is a permutation of every window of every shard, seeded by `(--seed, epoch)`.
+  - `sample_batch` (the text path) draws with replacement. Over one epoch's worth of windows, that
+    would leave ~37% (1/e) of the corpus unseen and repeat other parts.
+- **The data state is one number,** the windows already used. The checkpoint stores it as
+  `"windows"`, and a resume continues from it.
+  - A batch depends only on its position in the stream, so the resume is exact even with another
+    `--batch` or `--accum`.
+  - Checked by hand: without the restore, the shards resume test fails (val NLL 3.8421 against
+    3.8417).
+  - **Resume with the same `--seq-len` and `--seed`.** The position counts windows of that length,
+    in that seed's order. With either changed, the run silently goes on with other data.
+- On the real 223 shards (CPU, 2026-12-14): 14,759,476 windows of 1,024 per epoch. The first
+  permutation takes 0.5 s and 0.57 GiB. A batch of 8×1024 reads in 2.6 ms, against ~1.5 s for its
+  forward+backward on the GPU.
+- `--val-shard` gives the eval windows: 64, spread over the shard, the same as `ft.eval_windows(...,
+  spread=True)`.
+- `--shards` requires `--tree` and `--val-shard`, and excludes `--text-file`.
+- **`--schedule wsd`** holds the LR after warmup and decays it linearly to `--min-lr-ratio` over the
+  last `--decay-frac` steps (default 0.2). `--steps` only decides where the decay starts, so a
+  checkpoint from the constant part can continue with a larger `--steps`. `cosine` stays the default
+  and is computed exactly as before (`lr_scale`).
+- **Records now carry `tokens` and `tok_s`.** `tok_s` covers the training tokens since the previous
+  eval, eval time excluded and checkpoint writes included.
+- **`--snapshot-every N`** keeps the weights alone in `pesos_passoNNNNNNN.pt` every N steps (11.5 GB
+  at D = 34), next to the rolling `checkpoint.pt` (~24 GB with the optimizer state). All writes,
+  `model.pt` included, go through a `.tmp` and a rename.
 
 Verification tooling in `tools/` (run from the repo root; outputs are checked into
 `tools/resultados/` and `tools/mutacao/resultados/`):
@@ -360,7 +400,9 @@ spread=True)`), so `val_nll` becomes training NLL.
 Dependency chain: `adaptive_huffman` → `adaptive_dataset` → `token_partition` (Huffman codes)
 → `tree_lm` (`TreeSpec`, reference model) → `tree_attention` → `smol_tree` → `finetune_smol_tree` /
 `build_tree` → `train_smol_tree_full`. `build_tree` and `train_smol_tree_full` reuse helpers from
-`finetune_smol_tree` (`ft.load_texts`, `ft.tokenize`, `ft.die`).
+`finetune_smol_tree` (`ft.load_texts`, `ft.tokenize`, `ft.die`). For a big corpus, the data path is
+`tokenizar_shards` → `count_shards` (the tree) → `dados_shards` (the windows) →
+`train_smol_tree_full --shards`, which reads its list with `count_shards.read_list`.
 
 - **`TreeSpec`** (`tree_lm.py`) is the shared vocabulary-tree representation. It turns a list of
   codes (one per token ID) into tensors:

@@ -2,6 +2,7 @@
 import json
 import math
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -250,3 +251,108 @@ def test_spread_eval_windows_cover_the_whole_stream():
     assert [int(row[0]) for tokens, _ in first for row in tokens] == list(range(0, 80, 10))
     assert starts == [0, 120, 250, 370, 500, 620, 750, 870]          # 100 janelas, 8 igualmente espacadas
     assert all(torch.equal(targets, tokens + 1) for tokens, targets in spread)
+
+
+# --- treino nos shards .u32 do tokenizar_shards.py (dados_shards) -----------------------------
+
+@pytest.fixture(scope="module")
+def shard_setup(tiny_setup, tmp_path_factory):
+    """The tiny corpus the way tokenizar_shards writes it: two training shards, a held-out one, their list and tree."""
+    import build_tree
+    import tokenizar_shards as ts
+
+    model_dir, corpus = tiny_setup
+    root = tmp_path_factory.mktemp("shards")
+    tok = transformers.AutoTokenizer.from_pretrained(model_dir)
+    texts = [doc for doc in corpus.read_text().split("\n\n") if doc]
+    for name, docs in (("a", texts[:24]), ("b", texts[24:48]), ("val", texts[48:])):
+        ts.tokenizar(tok, docs)[0].tofile(root / f"{name}.u32")
+    (root / "lista").write_text(f"{root / 'a.u32'}\n# comentario\n{root / 'b.u32'}\n")
+    train = np.concatenate([np.fromfile(root / f"{name}.u32", dtype=np.uint32) for name in "ab"])
+    vocab = transformers.AutoConfig.from_pretrained(str(model_dir)).vocab_size
+    (root / "tree.json").write_text(json.dumps(build_tree.build(np.bincount(train, minlength=vocab).tolist())))
+    return model_dir, root
+
+
+def run_shards(model_dir, root, out_dir, *extra):
+    return tf.main(["-m", str(model_dir), "--shards", str(root / "lista"), "--val-shard", str(root / "val.u32"),
+                    "--tree", str(root / "tree.json"), "--out-dir", str(out_dir), "--seq-len", "16", "--batch", "2",
+                    "--steps", "4", "--eval-every", "2", "--warmup", "1", "--device", "cpu", *extra])
+
+
+def test_trains_on_shards_and_evaluates_on_the_held_out_shard(shard_setup, tmp_path, capsys):
+    model_dir, root = shard_setup
+    sizes = {name: np.fromfile(root / f"{name}.u32", dtype=np.uint32).size for name in ("a", "b", "val")}
+
+    assert run_shards(model_dir, root, tmp_path / "out") == 0
+    header, *evaluations = records(capsys)
+
+    assert header["data"] == "shards" and header["memorize"] is False
+    assert header["train_tokens"] == sizes["a"] + sizes["b"] and header["val_tokens"] == sizes["val"]
+    assert header["windows_per_epoch"] == (sizes["a"] - 1) // 16 + (sizes["b"] - 1) // 16
+    assert [e["step"] for e in evaluations] == [0, 2, 4] and all(math.isfinite(e["val_nll"]) for e in evaluations)
+    assert [e["tokens"] for e in evaluations[1:]] == [2 * 2 * 16, 4 * 2 * 16]          # passos x lote x seq_len
+    assert all(e["tok_s"] > 0 for e in evaluations[1:]) and "tokens" not in evaluations[0]
+    assert (tmp_path / "out" / "model.pt").exists()
+
+
+def test_shards_resume_from_the_windows_already_used(shard_setup, tmp_path, capsys):
+    model_dir, root = shard_setup
+    run_shards(model_dir, root, tmp_path / "straight", "--steps", "6", "--eval-every", "3")
+    straight = records(capsys)
+    run_shards(model_dir, root, tmp_path / "split", "--steps", "6", "--eval-every", "3", "--stop-at", "3")
+    capsys.readouterr()
+    assert torch.load(tmp_path / "split" / "checkpoint.pt", map_location="cpu")["windows"] == 3 * 2
+
+    run_shards(model_dir, root, tmp_path / "split", "--steps", "6", "--eval-every", "3", "--resume")
+    resumed = records(capsys)
+    assert [r["step"] for r in resumed[1:]] == [6]
+    assert resumed[-1]["val_nll"] == pytest.approx(straight[-1]["val_nll"], abs=1e-4)
+    assert resumed[-1]["tokens"] == straight[-1]["tokens"] == 6 * 2 * 16
+
+
+def test_shards_need_a_tree_and_a_held_out_shard_and_exclude_text(shard_setup, tmp_path):
+    model_dir, root = shard_setup
+    common = ["-m", str(model_dir), "--out-dir", str(tmp_path / "out"), "--device", "cpu"]
+    shards, val, tree = ("--shards", str(root / "lista")), ("--val-shard", str(root / "val.u32")), ("--tree", str(root / "tree.json"))
+    for extra in ((*shards, *val), (*shards, *tree), (*val, *tree), (*shards, *val, *tree, "--text-file", str(root / "lista"))):
+        with pytest.raises(SystemExit) as excinfo:
+            tf.main([*common, *extra])
+        assert excinfo.value.code == 2
+
+    (tmp_path / "lista").write_text(str(tmp_path / "nao_existe.u32"))
+    with pytest.raises(SystemExit) as excinfo:
+        tf.main([*common, "--shards", str(tmp_path / "lista"), *val, *tree])
+    assert excinfo.value.code == 1
+
+
+# --- agenda da LR e copias dos pesos -----------------------------------------------------------
+
+def test_cosine_schedule_is_unchanged_and_wsd_holds_then_decays_linearly():
+    for step in range(1, 101):
+        progress = step / 100
+        assert tf.lr_scale(step, 100, 10, 0.1) == min(1.0, step / 10) * (0.1 + (1 - 0.1) * 0.5 * (1 + math.cos(math.pi * progress)))
+
+    wsd = [tf.lr_scale(step, 100, 10, 0.1, "wsd", 0.2) for step in range(1, 101)]
+    assert wsd[:10] == pytest.approx([step / 10 for step in range(1, 11)])          # aquecimento
+    assert wsd[9:80] == [1.0] * 71                                                  # constante ate o passo 80
+    assert wsd[80:] == pytest.approx([1 - 0.9 * k / 20 for k in range(1, 21)])     # reta ate min_lr_ratio
+    assert wsd[-1] == pytest.approx(0.1)
+
+
+def test_wsd_extends_the_run_without_touching_the_steps_already_trained():
+    assert all(tf.lr_scale(step, 100, 10, 0.1, "wsd", 0.2) == tf.lr_scale(step, 500, 10, 0.1, "wsd", 0.2)
+               for step in range(1, 81))
+    assert tf.lr_scale(90, 100, 10, 0.1, "wsd", 0.0) == 1.0                          # sem queda: constante ate o fim
+
+
+def test_snapshots_keep_only_the_weights_every_n_steps(tiny_setup, tmp_path, capsys):
+    model_dir, corpus = tiny_setup
+    run(model_dir, corpus, tmp_path / "out", "--snapshot-every", "2", "--schedule", "wsd", "--decay-frac", "0.5")
+    out = tmp_path / "out"
+
+    assert sorted(path.name for path in out.glob("pesos_passo*.pt")) == ["pesos_passo0000002.pt", "pesos_passo0000004.pt"]
+    final, last = torch.load(out / "model.pt", map_location="cpu"), torch.load(out / "pesos_passo0000004.pt", map_location="cpu")
+    assert last.keys() == final.keys() and all(torch.equal(last[name], final[name]) for name in final)
+    assert not list(out.glob("*.tmp"))
+    assert records(capsys)[0]["schedule"] == "wsd"

@@ -18,9 +18,21 @@ build_tree.py, ou contando as frequencias do corpus de treino), deriva o modelo 
 treina todos os parametros. A comparacao que importa e `val_ppl` do modelo da arvore contra
 `baseline_ppl` da base: ambos sao o log-verossimilhanca exato do token.
 
+Corpus grande: --shards le os shards .u32 do tokenizar_shards.py (a mesma lista que o
+count_shards.py contou para a --tree) por memmap, sem tokenizar nada na partida, e treina em
+janelas SEM reposicao (dados_shards.py): cada janela uma vez por epoca, numa ordem fixada pela
+--seed. A posicao no fluxo vai no checkpoint, entao a retomada usa as janelas seguintes. A
+validacao vem de --val-shard, um shard que ficou fora da arvore e do treino.
+
+--schedule wsd mantem a LR constante depois do aquecimento e so a derruba nos ultimos
+--decay-frac passos: um checkpoint da parte constante pode continuar com um --steps maior sem
+mudar nada do que ja foi treinado. O cosine padrao cai ao longo do treino inteiro.
+
 Uso:
   train_smol_tree_full.py [-m MODELO] [-c CONFIG] [--text-file ARQ] [--tree ARVORE.json]
+                          [--shards LISTA --val-shard ARQ.u32]
                           [--out-dir DIR] [--steps N] [--batch N] [--accum N] [--seq-len N] [--lr X]
+                          [--schedule cosine|wsd] [--decay-frac X] [--save-every N] [--snapshot-every N]
                           [--from-scratch] [--no-restrict] [--emit even|end]
                           [--grad-checkpoint] [--dtype fp32|bf16] [--attention dense|flex|fa4]
 
@@ -30,19 +42,19 @@ Uso:
 nvidia-cutlass-dsl "apache-tvm-ffi>=0.1.11"`), que treina em SM90/SM100 e pede --dtype bf16.
 
 Saida: uma linha JSON por registro em stdout (cabecalho, avaliacao inicial e uma por
-`--eval-every`); em --out-dir: model.pt (state_dict inteiro), tree.json e codes.json.
+`--eval-every`, com os tokens ja treinados e os tokens/s desde a avaliacao anterior); em
+--out-dir: model.pt (state_dict inteiro), tree.json e codes.json, checkpoint.pt (--save-every:
+modelo, otimizadores e posicao nos dados) e pesos_passoNNNNNNN.pt (--snapshot-every: so os pesos).
 
 Otimizador: Muon (torch.optim.Muon) nas matrizes das camadas, os pesos dos ModuleLinear, com
 cada modulo ortogonalizado como matriz propria; AdamW no resto (embedding, cabeca hierarquica,
 vieses e ganhos das normas), que o Muon nao trata. Com adjust_lr_fn="match_rms_adamw" o passo do
 Muon tem o RMS do AdamW, entao --lr e --weight-decay valem o mesmo para os dois.
 
-Memoria (estimativa, SmolLM3-3B com 34 camadas duplicadas e cabeca de 128k vetores = ~6,0 B de
-parametros, ~5,5 B deles nas camadas): o Muon guarda um buffer por parametro e o AdamW dois. Em
-fp32, ~12 bytes/parametro nas camadas e ~16 no resto (~74 GB); em bf16 puro, ~6 e ~8 (~37 GB),
-mais ativacoes. Cabe numa
-GPU de 80 GB ou com sharding (FSDP/DeepSpeed, nao incluido). Para GPU menor, use uma base
-menor da mesma familia.
+Memoria (medida com a arvore do FineWeb2-HQ inteiro, D = 34: 5,76 B de parametros, 5,23 B deles
+no Muon; bf16, --grad-checkpoint): ~33 GiB de estado (pesos e gradientes, o buffer do Muon e os
+dois do AdamW) e pico de 34-47 GiB com micro-lotes de 4 a 16 x 1024 tokens. Em fp32 seriam ~12
+bytes/parametro nas camadas e ~16 no resto, fora de uma GPU de 80 GB sem sharding (nao incluido).
 """
 import argparse
 import json
@@ -54,6 +66,8 @@ from pathlib import Path
 import torch
 
 import build_tree
+import count_shards
+import dados_shards
 import finetune_smol_tree as ft
 import smol_tree
 import tree_lm
@@ -101,11 +115,33 @@ def make_optimizers(model, lr: float, weight_decay: float) -> list[torch.optim.O
     return [muon, adamw]
 
 
+def lr_scale(step: int, steps: int, warmup: int, min_lr_ratio: float, schedule: str = "cosine",
+             decay_frac: float = 0.2) -> float:
+    """Fator da LR no passo `step` (1..steps), depois de um aquecimento linear de `warmup` passos.
+
+    cosine: cai em cosseno de 1 ate min_lr_ratio ao longo do treino inteiro.
+    wsd: fica em 1 e so nos ultimos round(decay_frac * steps) passos desce em reta ate min_lr_ratio.
+    No wsd o total so decide onde a queda comeca: ate ali, um --steps maior da os mesmos fatores."""
+    warm = min(1.0, step / max(warmup, 1))
+    if schedule == "cosine":
+        progress = step / max(steps, 1)
+        return warm * (min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
+    decay = round(decay_frac * steps)
+    start = steps - decay
+    if decay == 0 or step <= start:
+        return warm
+    return warm * (1 - (1 - min_lr_ratio) * (step - start) / decay)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="train_smol_tree_full.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("-m", "--model", default=ft.DEFAULT_MODEL)
     parser.add_argument("-c", "--config", default="por_Latn", help="config do FineWeb2-HQ")
     parser.add_argument("--text-file", default=None, help="corpus local (documentos separados por linha em branco)")
+    parser.add_argument("--shards", default=None,
+                        help="lista de shards .u32 do tokenizar_shards.py, um por linha (a mesma do count_shards.py): treina "
+                             "neles em janelas sem reposicao, sem tokenizar nada; pede --tree e --val-shard")
+    parser.add_argument("--val-shard", default=None, help="shard .u32 de validacao, fora da arvore e do treino (com --shards)")
     parser.add_argument("--tree", default=None, help="arvore gerada por build_tree.py (padrao: conta as frequencias do corpus de treino)")
     parser.add_argument("--out-dir", default="smol_tree_full_out")
     parser.add_argument("--max-docs", type=int, default=5000)
@@ -121,6 +157,9 @@ def main(argv=None):
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--warmup", type=int, default=50)
+    parser.add_argument("--schedule", choices=("cosine", "wsd"), default="cosine",
+                        help="cosine: cai ao longo do treino inteiro; wsd: constante, caindo so nos ultimos --decay-frac passos")
+    parser.add_argument("--decay-frac", type=float, default=0.2, help="fracao final dos passos em que o wsd desce ate --min-lr-ratio")
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32", help="tipo dos parametros treinaveis")
     parser.add_argument("--device", default="auto")
@@ -131,6 +170,8 @@ def main(argv=None):
     parser.add_argument("--attention", choices=("dense", "flex", "fa4"), default="dense",
                         help="dense: mascara (B,T,T); flex: FlexAttention com blocos esparsos; fa4: FlashAttention-4 do Kernel Hub")
     parser.add_argument("--save-every", type=int, default=0, help="grava checkpoint.pt a cada N passos (0 = so ao final)")
+    parser.add_argument("--snapshot-every", type=int, default=0,
+                        help="grava so os pesos em pesos_passoNNNNNNN.pt a cada N passos, sem apagar os anteriores (0 = nunca)")
     parser.add_argument("--resume", action="store_true", help="retoma de --out-dir/checkpoint.pt (modelo, otimizador, dados)")
     parser.add_argument("--stop-at", type=int, default=0, help="para (gravando o checkpoint) ao chegar a este passo; --steps continua a ser o total")
     parser.add_argument("--seed", type=int, default=0)
@@ -140,6 +181,14 @@ def main(argv=None):
         ft.die("--steps, --seq-len, --batch, --accum e --val-docs invalidos", 2)
     if args.attention == "fa4" and args.dtype != "bf16":
         ft.die("--attention fa4 pede --dtype bf16 (o kernel so aceita float16/bfloat16)", 2)
+    if args.shards and not (args.tree and args.val_shard):
+        ft.die("--shards pede --tree (do count_shards.py, sobre a mesma lista) e --val-shard", 2)
+    if args.shards and args.text_file:
+        ft.die("use --shards ou --text-file, nao os dois", 2)
+    if args.val_shard and not args.shards:
+        ft.die("--val-shard so vale com --shards", 2)
+    if not 0 <= args.decay_frac <= 1 or args.snapshot_every < 0:
+        ft.die("--decay-frac precisa estar entre 0 e 1, e --snapshot-every ser >= 0", 2)
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -153,15 +202,26 @@ def main(argv=None):
     base = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
     vocab, n_layers = base.config.vocab_size, base.config.num_hidden_layers
 
-    texts = ft.load_texts(args)
-    if len(texts) <= args.val_docs:
-        ft.die(f"poucos documentos ({len(texts)}) para --val-docs {args.val_docs}", 1)
-    memorize = args.val_docs == 0
-    train = torch.tensor(ft.tokenize(tokenizer, texts if memorize else texts[:-args.val_docs]), dtype=torch.long)
-    val = train if memorize else torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
-    if train.numel() <= args.seq_len + 1:
-        ft.die("o corpus de treino e menor que uma janela", 1)
-    windows = ft.eval_windows(val, args.seq_len, args.batch, device, spread=memorize)
+    source = None                  # com --shards: as janelas de treino, lidas sem reposicao dos .u32
+    if args.shards:
+        try:
+            source = dados_shards.JanelasSemReposicao(count_shards.read_list(args.shards), args.seq_len, args.seed)
+            windows = dados_shards.janelas_de_validacao(args.val_shard, args.seq_len, args.batch, device)
+            train_tokens, val_tokens = source.tokens, len(dados_shards.abrir(args.val_shard))
+        except (OSError, ValueError) as error:
+            ft.die(f"--shards: {error}", 1)
+        memorize = False
+    else:
+        texts = ft.load_texts(args)
+        if len(texts) <= args.val_docs:
+            ft.die(f"poucos documentos ({len(texts)}) para --val-docs {args.val_docs}", 1)
+        memorize = args.val_docs == 0
+        train = torch.tensor(ft.tokenize(tokenizer, texts if memorize else texts[:-args.val_docs]), dtype=torch.long)
+        val = train if memorize else torch.tensor(ft.tokenize(tokenizer, texts[-args.val_docs:]), dtype=torch.long)
+        if train.numel() <= args.seq_len + 1:
+            ft.die("o corpus de treino e menor que uma janela", 1)
+        windows = ft.eval_windows(val, args.seq_len, args.batch, device, spread=memorize)
+        train_tokens, val_tokens = train.numel(), val.numel()
     baseline = ft.evaluate(base, windows, flat=True)
 
     # a arvore vem so das frequencias do dataset (Huffman puro) e decide as camadas do modelo
@@ -200,17 +260,25 @@ def main(argv=None):
                       "params": params, "trainable_params": sum(p.numel() for p in model.trainable_parameters()),
                       "muon_params": sum(m.weight.numel() for m in model.modules() if isinstance(m, tree_lm.ModuleLinear)),
                       "dtype": args.dtype, "attention": args.attention,
-                      "memorize": memorize, "train_tokens": train.numel(), "val_tokens": val.numel(),
+                      "data": "shards" if source else "text", "memorize": memorize,
+                      "train_tokens": train_tokens, "val_tokens": val_tokens,
+                      "windows_per_epoch": source.por_epoca if source else None, "schedule": args.schedule,
                       "baseline_nll": round(baseline, 4), "baseline_ppl": round(math.exp(baseline), 3)}), flush=True)
 
     start = time.time()
+    tokens_per_step = args.batch * args.accum * args.seq_len
+    clock = {}                     # inicio do trecho medido por tok_s: hora e tokens ja treinados
 
     def report(step: int, loss=None):
+        now = time.time()          # antes da avaliacao: tok_s mede so o treino (e os checkpoints)
         nll = ft.evaluate(model, windows, flat=False)
         record = {"step": step, "val_nll": round(nll, 4), "val_ppl": round(math.exp(min(nll, 50)), 3),
                   "seconds": round(time.time() - start, 1)}
         if loss is not None:
             record["train_loss"] = round(loss, 4)
+            record["tokens"] = step * tokens_per_step
+            record["tok_s"] = round((record["tokens"] - clock["tokens"]) / max(now - clock["time"], 1e-9))
+            clock.update(time=time.time(), tokens=record["tokens"])
         print(json.dumps(record), flush=True)
 
     out_dir = Path(args.out_dir)
@@ -226,33 +294,44 @@ def main(argv=None):
     optimizers = make_optimizers(model, args.lr, args.weight_decay)
     generator = torch.Generator().manual_seed(args.seed)
     first_step = 1
+    used = 0                       # janelas do --shards ja treinadas: o estado dos dados com --shards
     if resuming:
         state = torch.load(checkpoint_path, map_location="cpu")
         model.load_state_dict(state["model"], strict=False)       # strict=False: buffers nao persistentes ficam de fora
         for optimizer, optimizer_state in zip(optimizers, state["optimizers"], strict=True):
             optimizer.load_state_dict(optimizer_state)
         generator.set_state(state["generator"])
+        used = state.get("windows", 0)
         first_step = state["step"] + 1
         model.to(device)
 
+    def save_atomic(payload, path: Path) -> None:
+        partial = path.with_name(path.name + ".tmp")
+        torch.save(payload, partial)
+        partial.replace(path)              # atomico: um corte no meio da gravacao preserva o arquivo anterior
+
+    def weights() -> dict:
+        return {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()}
+
     def save_checkpoint(step: int) -> None:
-        partial = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
-        torch.save({"step": step, "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                    "optimizers": [optimizer.state_dict() for optimizer in optimizers],
-                    "generator": generator.get_state()}, partial)
-        partial.replace(checkpoint_path)       # atomico: um corte no meio da gravacao preserva o checkpoint anterior
+        save_atomic({"step": step, "model": weights(), "optimizers": [optimizer.state_dict() for optimizer in optimizers],
+                     "generator": generator.get_state(), "windows": used}, checkpoint_path)
 
     loss_value = None
+    clock.update(time=time.time(), tokens=(first_step - 1) * tokens_per_step)
     for step in range(first_step, args.steps + 1):
-        progress = step / max(args.steps, 1)
-        scale = min(1.0, step / max(args.warmup, 1)) * (args.min_lr_ratio + (1 - args.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
+        scale = lr_scale(step, args.steps, args.warmup, args.min_lr_ratio, args.schedule, args.decay_frac)
         for optimizer in optimizers:
             for group in optimizer.param_groups:
                 group["lr"] = args.lr * scale
             optimizer.zero_grad()
         loss_value = 0.0
         for _ in range(args.accum):
-            tokens, targets = ft.sample_batch(train, args.batch, args.seq_len, generator, device)
+            if source is not None:
+                tokens, targets = source.lote(used, args.batch, device)
+                used += args.batch
+            else:
+                tokens, targets = ft.sample_batch(train, args.batch, args.seq_len, generator, device)
             loss = model.loss(tokens, targets) / args.accum
             loss.backward()
             loss_value += loss.item()
@@ -263,10 +342,12 @@ def main(argv=None):
             report(step, loss_value)
         if (args.save_every and step % args.save_every == 0) or step == args.stop_at:
             save_checkpoint(step)
+        if args.snapshot_every and step % args.snapshot_every == 0:
+            save_atomic(weights(), out_dir / f"pesos_passo{step:07d}.pt")
         if step == args.stop_at:
             return 0
 
-    torch.save({name: tensor.detach().cpu() for name, tensor in model.state_dict().items()}, out_dir / "model.pt")
+    save_atomic(weights(), out_dir / "model.pt")
     return 0
 
 
