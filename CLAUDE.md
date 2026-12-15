@@ -279,6 +279,26 @@ Probe script: `$B/huffman_runs/sonda_d34/sonda_d34.py`, kept outside the repo. I
 - **Step 0:** the D = 34 model scores NLL **12.59** on 64 spread 1024-token windows of `000_00223`.
   That is still above the uniform 11.76. SmolLM3-3B-Base scores **2.0118** on the same windows.
 
+### Pilots of the full training (started 2026-12-14 23:59 UTC)
+
+The question: which LR, and how fast the D = 34 model recovers from its step-0 NLL. The two runs
+are `$B/huffman_runs/piloto_d34_lr1e-3` (GPU 3) and `piloto_d34_lr3e-4` (GPU 4).
+- **Recipe:**
+  - the D = 34 full-corpus tree, from the SmolLM3 weights;
+  - `--shards arvore.lista --val-shard 000_00223.u32`;
+  - 8×1024 tokens with `--accum 8`, so 65,536 tokens per step; 763 steps ≈ 50M tokens;
+  - warmup 50, then a constant LR (`--schedule wsd --decay-frac 0`), so the runs differ only in LR;
+  - an eval every 50 steps and a checkpoint every 100.
+
+  The same `--seed` gives both the same windows.
+- **Each run dir freezes its code in `codigo/`.** `VERSAO.txt` gives the commit and the uncommitted
+  changes, and `retomar.sh` runs that copy. Editing the repo or switching branches therefore cannot
+  change a run between a restart and its resume. Do the same for the full run.
+- Over the 64 windows spread across all of `000_00223`, SmolLM3-3B-Base scores **1.97**. The D = 34
+  model starts at **12.6544**.
+- Resume after a container restart: `cd <run> && GPU=<n> setsid nohup ./retomar.sh >> treino.log
+  2>&1 < /dev/null &`.
+
 ### Memorizing the Bible (`--val-docs 0`)
 
 Can the D-layer tree model store a corpus verbatim? `--val-docs 0` trains on every document and
